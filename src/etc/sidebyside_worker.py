@@ -281,9 +281,12 @@ def annotate_foma_video(in_path, out_path, fish_csv, speed_csv, foma_loc_csv,
     fish_t = _anchor_times(fish, t0, video_dur)
     speed_t = _anchor_times(speed, t0, video_dur)
 
-    # Output is rotated 90 deg CW, so the writer frame size is (h, w) swapped.
+    # No rotation here: video_camera_node already bakes the room-alignment
+    # rotation into fish_camera/image (both the recorded video and the pose
+    # detector read that same rotated stream), so overlays drawn in these frame
+    # coords already line up. Writer keeps the native (w, h).
     fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-    out = cv2.VideoWriter(out_path, fourcc, fps, (h, w))
+    out = cv2.VideoWriter(out_path, fourcc, fps, (w, h))
     if not out.isOpened():
         cap.release()
         print(f'overlay: cannot open writer {out_path}')
@@ -298,17 +301,12 @@ def annotate_foma_video(in_path, out_path, fish_csv, speed_csv, foma_loc_csv,
             # Swap R<->B before drawing so the overlay colors render correctly.
             frame = frame[:, :, ::-1].copy()
         t = idx / fps
-        # Draw vector shapes in the native (un-rotated) frame so the math
-        # matches the GUI/CSV coords, then rotate the whole frame 90 deg CW so
-        # the vectors rotate together with the video. Text is deferred and
-        # drawn upright after rotation (rotating it would make it unreadable).
+        # Shapes and text are drawn directly in the (already camera-rotated)
+        # frame coords — no post-close rotation.
         texts = _draw_fish_overlay(frame, _nearest(fish, fish_t, t))
         texts += _draw_foma_overlay(frame, _nearest(speed, speed_t, t), w, h)
-        frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
-        # 90 CW point map: (x, y) -> (h - 1 - y, x), h = pre-rotation height.
         for tx, ty, s, scale, thick in texts:
-            rx, ry = h - 1 - ty, tx
-            cv2.putText(frame, s, (rx, ry), cv2.FONT_HERSHEY_SIMPLEX, scale,
+            cv2.putText(frame, s, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, scale,
                         (255, 255, 255), thick, cv2.LINE_AA)
         out.write(frame)
         idx += 1

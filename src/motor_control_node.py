@@ -25,6 +25,13 @@ class MotorControlNode(AbstractNode):
         rospy.Subscriber('motor_control/vector',  Vector3,  self.__handle_vector, queue_size=1, tcp_nodelay=True)
         rospy.Subscriber('motor_control/twist',   Twist,    self.__handle_twist, queue_size=1, tcp_nodelay=True)
         rospy.Subscriber('motor_control/rotate',  Float32,  self.__handle_rotate, queue_size=1, tcp_nodelay=True)
+        # Camera rotation (deg CW) baked into fish_camera/image by video_camera_node.
+        # The pose the detector returns is in that rotated image frame, so the
+        # movement direction we derive must be rotated back to the FOMA body frame
+        # by (rotation - baseline) to stay physically correct as the GUI rotates
+        # the camera. Baseline == the rotation the loop was tuned at (historical
+        # k=3 == 90 CW), so default gives identical behavior.
+        rospy.Subscriber('fish_camera/set_rotation', Float32, self.__handle_cam_rotation, queue_size=1)
 
         rospy.Service('motor_control/bypass_lidar', SetBool, self.__bypass_lidar)
         rospy.Service('motor_control/set_speed', Float, self.__set_speed)
@@ -32,6 +39,9 @@ class MotorControlNode(AbstractNode):
         g = rospy.get_param
         self.__foma_camera_frame_shape = tuple(g('/FOMA_CAMERA_FRAME_SHAPE'))
         self.__direction_epsilon = g('/DIRECTION_EPSILON')
+        # Camera rotation state + the baseline it was tuned at.
+        self.__cam_rotation_baseline = float(g('/FOMA_VIDEO_ROTATION_DEG', 90.0))
+        self.__cam_rotation_deg = self.__cam_rotation_baseline
         _safety_distance = g('/SAFETY_DISTANCE')
         self.__safety_distance_vector = _safety_distance / np.cos(np.abs(np.arange(-45, 45) * np.pi / 180))
 
@@ -180,12 +190,23 @@ class MotorControlNode(AbstractNode):
                     msg.twist.angular.x)   #        angular.x is the ‘left/right’ component
         )
 
+        # Gating diff is rotation-invariant (both angles rotate with the image),
+        # so compute it in the image frame.
         diff = (direction_angle - center_to_fish_angle + 180) % 360 - 180
 
         if abs(diff) <= self.__direction_epsilon:
-            self.__handle_angle(Float32(direction_angle))
+            # Rotate the image-frame direction back into the FOMA body frame so
+            # the robot moves correctly regardless of camera rotation. Image is
+            # rotated CW by (rotation - baseline), so undo it CCW here.
+            body_angle = (direction_angle - (self.__cam_rotation_deg - self.__cam_rotation_baseline)) % 360
+            self.__handle_angle(Float32(body_angle))
         else:
             self.__handle_vector(Vector3(0, 0, 0))
+
+    def __handle_cam_rotation(self, msg: Float32):
+        self.__cam_rotation_deg = float(msg.data)
+        self.loginfo(f"Motor control: camera rotation now {self.__cam_rotation_deg:.0f} deg "
+                     f"(baseline {self.__cam_rotation_baseline:.0f})")
 
     def __handle_angle(self, msg: Float32):
         angle = msg.data % 360

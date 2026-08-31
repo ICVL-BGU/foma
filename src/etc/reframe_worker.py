@@ -380,8 +380,8 @@ def main():
         os.path.join(args.output_folder, "foma_video.mp4"),
     ]
     for vf in files:
-        # foma_video.mp4 rotation now happens in sidebyside_worker after the
-        # overlays are drawn, so vectors rotate together with the frame.
+        # No rotation here: video_camera_node bakes the room-alignment rotation
+        # into fish_camera/image, so foma_video.mp4 is already oriented on disk.
         ok, msg, new_fps, frames = reframe_single_file(
             vf,
             args.start_s,

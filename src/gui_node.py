@@ -6,6 +6,7 @@ import rospy
 import cv2
 import numpy as np
 import csv
+import json
 import os
 import datetime
 import math
@@ -33,6 +34,13 @@ from PyQt5.QtWidgets import (
     QGroupBox,
     QRadioButton,
     QInputDialog,
+    QComboBox,
+    QDoubleSpinBox,
+    QSpinBox,
+    QFormLayout,
+    QHBoxLayout,
+    QListWidget,
+    QDialogButtonBox,
     )
 
 # ROS imports
@@ -49,6 +57,7 @@ from std_srvs.srv import SetBool
 from foma.srv import Check, Write, Float, String
 from foma.msg import FomaLocation, TrialEvent
 from etc import jpeg
+from etc import protocol as protocol_mod
 from etc.gl_image_widget import GLImageWidget
 
 class MainWindow(QMainWindow):
@@ -80,6 +89,10 @@ class MainWindow(QMainWindow):
     def __init_signals(self):
         self.services_updated.connect(self.__update_services)
         self.go_home_state_signal.connect(self.__update_go_home_state)
+
+        # Push the initial camera rotation once the camera node has had time to
+        # subscribe, so the recorded video starts at the configured alignment.
+        QTimer.singleShot(2000, self.__publish_camera_rotation)
 
         # Latest-frame refs; written by ROS subscriber threads, read by the
         # display timer on the GUI thread. ndarray ref assignment is atomic
@@ -142,6 +155,25 @@ class MainWindow(QMainWindow):
         self.__session_folder = None
         self.__current_trial = 0
 
+        # Experiment protocol (loaded from ~/foma_protocols/*.json). None until
+        # the operator loads or creates one; New Session nags if still None.
+        self.__active_protocol = None
+        self.__active_protocol_path = None
+
+        # Camera-to-room alignment (deg CW), baked into the recorded foma_video
+        # by video_camera_node. Two summed parts:
+        #   __cam_align_offset  = manual mounting offset (operator "Align" control)
+        #   __cam_heading       = cumulative COMMANDED body rotation (reset spins),
+        #                         so the video counter-rotates to stay room-aligned.
+        # Manual drift-correction fixes are intentionally NOT tracked here.
+        self.__cam_align_offset = float(rospy.get_param('/FOMA_VIDEO_ROTATION_DEG', 90.0))
+        self.__cam_heading = 0.0
+
+        # Open-loop rotate rate (deg/s) used to time reset rotations. Calibrate
+        # on hardware; see __do_reset_rotation.
+        self.__reset_rotate_speed = float(rospy.get_param('/RESET_ROTATE_DEG_PER_SEC', 45.0))
+        self.__reset_rotate_cmd = float(rospy.get_param('/RESET_ROTATE_CMD', 1.0))
+
         # Trial timer
         self.__trial_cap_default = 600  # default trial cap = 10 minutes
         self.__trial_cap_seconds = self.__trial_cap_default
@@ -183,7 +215,10 @@ class MainWindow(QMainWindow):
         self.__BL_layout.addWidget(self.__show_fish_direction_cb, 0, 3, 1, 1, alignment=Qt.AlignCenter)
         self.__BL_layout.addWidget(self.__show_foma_direction_cb, 1, 3, 1, 1, alignment=Qt.AlignCenter)
         self.__BL_layout.addWidget(self.__room_display_group, 0, 4, 2, 1, alignment=Qt.AlignCenter)
-        
+        self.__BL_layout.addWidget(self.__protocol_button, 0, 5, alignment=Qt.AlignCenter)
+        self.__BL_layout.addWidget(self.__protocol_name_label, 1, 5, alignment=Qt.AlignCenter)
+        self.__BL_layout.addWidget(self.__align_group, 0, 6, 2, 1, alignment=Qt.AlignCenter)
+
         self.__BL_widget = QFrame()
         self.__BL_widget.setFrameStyle(QFrame.Shape.Box | QFrame.Shadow.Raised)
         self.__BL_widget.setLineWidth(2)
@@ -338,6 +373,33 @@ class MainWindow(QMainWindow):
         self.__room_display_group = QGroupBox("Top-Right Display")
         self.__room_display_group.setLayout(room_display_layout)
 
+        # Protocol manager button (top-level: load/create/edit/save protocols)
+        self.__protocol_button = QPushButton("Protocol")
+        self.__protocol_button.setMaximumHeight(50)
+        self.__protocol_button.clicked.connect(self.__open_protocol_manager)
+
+        # Active-protocol name label
+        self.__protocol_name_label = QLabel("Protocol: (none)")
+        self.__protocol_name_label.setAlignment(Qt.AlignHCenter)
+
+        # Manual camera-align control: nudges the mounting offset by 90 deg CW.
+        # Baked into the recorded foma_video via fish_camera/set_rotation.
+        self.__align_ccw_button = QPushButton("⟲ Align")
+        self.__align_ccw_button.setMaximumHeight(50)
+        self.__align_ccw_button.setToolTip("Rotate FOMA camera 90° CCW (recorded video)")
+        self.__align_ccw_button.clicked.connect(lambda: self.__nudge_camera_align(-90))
+
+        self.__align_cw_button = QPushButton("Align ⟳")
+        self.__align_cw_button.setMaximumHeight(50)
+        self.__align_cw_button.setToolTip("Rotate FOMA camera 90° CW (recorded video)")
+        self.__align_cw_button.clicked.connect(lambda: self.__nudge_camera_align(90))
+
+        align_layout = QHBoxLayout()
+        align_layout.addWidget(self.__align_ccw_button)
+        align_layout.addWidget(self.__align_cw_button)
+        self.__align_group = QGroupBox("Camera Align")
+        self.__align_group.setLayout(align_layout)
+
     def __init_data_widgets(self):
         # Subject ID label init
         self.__subject_id_text_label = QLabel("Subject ID:")
@@ -428,7 +490,10 @@ class MainWindow(QMainWindow):
         self.__motor_control_vector = rospy.Publisher('motor_control/vector', Vector3, queue_size=1, tcp_nodelay=True)
         self.__control_mode_pub = rospy.Publisher("control/mode", StringMsg, queue_size=1)
         self.__event_pub = rospy.Publisher('trial_events', TrialEvent, queue_size=100)
-        
+        # Live camera rotation (deg CW) -> video_camera_node bakes it into the
+        # published/recorded foma_video so the disk video is room-aligned.
+        self.__cam_rotation_pub = rospy.Publisher('fish_camera/set_rotation', Float32, queue_size=1)
+
         # Writer services - one for each writer node
         self.__writer_services = [
             rospy.ServiceProxy('csv_writer_foma_location/write', Write),
@@ -1174,8 +1239,240 @@ class MainWindow(QMainWindow):
 
         return latest_path, subject_id, trial_count
 
+    # ---------------------- camera alignment / rotation --------------------
+    def __publish_camera_rotation(self):
+        """Push the current total rotation (manual offset + commanded heading)
+        to video_camera_node so the recorded foma_video stays room-aligned."""
+        total = (self.__cam_align_offset + self.__cam_heading) % 360
+        try:
+            self.__cam_rotation_pub.publish(Float32(total))
+        except Exception as e:
+            self.logwarn(f"Failed publishing camera rotation: {e}")
+        return total
+
+    def __nudge_camera_align(self, delta_deg):
+        """Operator manual mounting-offset adjustment (±90)."""
+        self.__cam_align_offset = (self.__cam_align_offset + delta_deg) % 360
+        total = self.__publish_camera_rotation()
+        self.__log_event("camera_align", f"Manual align offset -> {self.__cam_align_offset:.0f} deg (total {total:.0f})")
+        self.__session_log("camera_align", f"offset={self.__cam_align_offset:.0f} total={total:.0f}")
+
+    def __track_commanded_rotation(self, delta_deg):
+        """Record a deliberate body rotation so the video counter-rotates to keep
+        room alignment. delta_deg > 0 == CW body turn."""
+        self.__cam_heading = (self.__cam_heading - delta_deg) % 360  # counter-rotate video
+        self.__publish_camera_rotation()
+
+    # ---------------------- protocol management ----------------------------
+    def __session_log(self, event_type, details=""):
+        """Append an event to a session-level CSV. Unlike __log_event (which
+        only lands in a trial CSV while event_writer is subscribed), this
+        captures pre-trial / between-trial events (protocol load, camera align,
+        reset actions) for the whole session."""
+        if not self.__session_folder:
+            return
+        try:
+            path = os.path.join(self.__session_folder, "session_events.csv")
+            new = not os.path.isfile(path)
+            with open(path, "a", newline="") as f:
+                w = csv.writer(f)
+                if new:
+                    w.writerow(["stamp", "event_type", "details"])
+                w.writerow([datetime.datetime.now().isoformat(timespec="seconds"),
+                            event_type, details])
+        except Exception as e:
+            self.logwarn(f"session_log failed: {e}")
+
+    def __persist_protocol_to_session(self):
+        """Freeze the active protocol (or the defaults, if none) into
+        <session>/protocol.json so Load Session can restore it."""
+        if not self.__session_folder:
+            return
+        proto = self.__active_protocol or protocol_mod.default_protocol()
+        try:
+            with open(os.path.join(self.__session_folder, "protocol.json"), "w") as f:
+                json.dump(protocol_mod.normalize(proto), f, indent=2)
+        except Exception as e:
+            self.logwarn(f"Could not persist protocol to session: {e}")
+
+    def __update_protocol_label(self):
+        name = self.__active_protocol["name"] if self.__active_protocol else "(none)"
+        self.__protocol_name_label.setText(f"Protocol: {name}")
+
+    def __set_active_protocol(self, proto, path):
+        self.__active_protocol = protocol_mod.normalize(proto)
+        self.__active_protocol_path = path
+        # Apply trial cap immediately so the timer uses the protocol value.
+        cap = int(self.__active_protocol["trial"]["cap_seconds"])
+        self.__trial_cap_default = cap
+        self.__trial_cap_seconds = cap
+        self.__update_protocol_label()
+        self.__log_event("protocol_loaded", f"{self.__active_protocol['name']} ({path})")
+        self.__session_log("protocol_loaded", f"{self.__active_protocol['name']} ({path})")
+
+    def __open_protocol_manager(self):
+        """Top-level protocol menu: Load / New / Edit active / from an existing."""
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Experiment Protocols")
+        dlg.setMinimumWidth(360)
+        v = QVBoxLayout(dlg)
+
+        v.addWidget(QLabel(f"Folder: {protocol_mod.PROTOCOL_DIR}"))
+        listw = QListWidget()
+        items = protocol_mod.list_protocols()
+        for name, path in items:
+            listw.addItem(name)
+        v.addWidget(listw)
+
+        btn_row = QHBoxLayout()
+        load_btn = QPushButton("Load")
+        new_btn = QPushButton("New")
+        edit_btn = QPushButton("Edit")
+        for b in (load_btn, new_btn, edit_btn):
+            btn_row.addWidget(b)
+        v.addLayout(btn_row)
+        close_box = QDialogButtonBox(QDialogButtonBox.Close)
+        close_box.rejected.connect(dlg.reject)
+        v.addWidget(close_box)
+
+        def selected_path():
+            row = listw.currentRow()
+            return items[row][1] if 0 <= row < len(items) else None
+
+        def do_load():
+            path = selected_path()
+            if path is None:
+                QMessageBox.warning(dlg, "No selection", "Select a protocol to load.")
+                return
+            try:
+                proto = protocol_mod.load(path)
+            except Exception as e:
+                QMessageBox.critical(dlg, "Load failed", str(e))
+                return
+            self.__set_active_protocol(proto, path)
+            dlg.accept()
+
+        def do_new():
+            if self.__edit_protocol_dialog(protocol_mod.default_protocol()):
+                dlg.accept()
+
+        def do_edit():
+            path = selected_path()
+            base = None
+            if path is not None:
+                try:
+                    base = protocol_mod.load(path)
+                except Exception as e:
+                    QMessageBox.critical(dlg, "Load failed", str(e))
+                    return
+            elif self.__active_protocol is not None:
+                base = self.__active_protocol
+            else:
+                base = protocol_mod.default_protocol()
+            if self.__edit_protocol_dialog(base):
+                dlg.accept()
+
+        load_btn.clicked.connect(do_load)
+        new_btn.clicked.connect(do_new)
+        edit_btn.clicked.connect(do_edit)
+        dlg.exec_()
+
+    def __edit_protocol_dialog(self, base):
+        """Form to create/tweak a protocol. On accept, saves to disk (overwrite
+        or save-as via the name field) and makes it the active protocol.
+        Returns True if a protocol was saved+activated."""
+        base = protocol_mod.normalize(base)
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Edit Protocol")
+        form = QFormLayout(dlg)
+
+        name_edit = QLineEdit(base["name"])
+        form.addRow("Name", name_edit)
+
+        cap_spin = QSpinBox(); cap_spin.setRange(1, 24 * 3600)
+        cap_spin.setValue(int(base["trial"]["cap_seconds"]))
+        form.addRow("Trial cap (s)", cap_spin)
+
+        return_combo = QComboBox(); return_combo.addItems(protocol_mod.RETURN_TO_CHOICES)
+        return_combo.setCurrentText(base["reset"]["return_to"])
+        form.addRow("Return to", return_combo)
+
+        cx_spin = QDoubleSpinBox(); cx_spin.setRange(0.0, 1.0); cx_spin.setSingleStep(0.01)
+        cy_spin = QDoubleSpinBox(); cy_spin.setRange(0.0, 1.0); cy_spin.setSingleStep(0.01)
+        cx_spin.setValue(float(base["reset"]["custom_xy"][0]))
+        cy_spin.setValue(float(base["reset"]["custom_xy"][1]))
+        custom_row = QHBoxLayout(); custom_row.addWidget(cx_spin); custom_row.addWidget(cy_spin)
+        custom_w = QWidget(); custom_w.setLayout(custom_row)
+        form.addRow("Custom x,y", custom_w)
+
+        rot = base["reset"]["rotate"]
+        rot_enable = QCheckBox("Rotate on reset"); rot_enable.setChecked(bool(rot["enabled"]))
+        form.addRow(rot_enable)
+        steps_combo = QComboBox(); steps_combo.addItems(protocol_mod.ROTATE_STEPS_CHOICES)
+        steps_combo.setCurrentText(rot["steps"])
+        form.addRow("Rotate steps", steps_combo)
+        dir_combo = QComboBox(); dir_combo.addItems(protocol_mod.ROTATE_DIR_CHOICES)
+        dir_combo.setCurrentText(rot["direction"])
+        form.addRow("Rotate direction", dir_combo)
+        num_random = QCheckBox("Random count"); num_random.setChecked(rot["num_rotations"] == "random")
+        num_spin = QSpinBox(); num_spin.setRange(1, 100)
+        num_spin.setValue(rot["num_rotations"] if isinstance(rot["num_rotations"], int) else 1)
+        num_row = QHBoxLayout(); num_row.addWidget(num_spin); num_row.addWidget(num_random)
+        num_w = QWidget(); num_w.setLayout(num_row)
+        form.addRow("Num rotations", num_w)
+
+        lights = base["reset"]["lights"]
+        lights_combo = QComboBox(); lights_combo.addItems(protocol_mod.LIGHTS_STATE_CHOICES)
+        lights_combo.setCurrentText(lights["state"])
+        form.addRow("Lights on reset", lights_combo)
+        dim_spin = QDoubleSpinBox(); dim_spin.setRange(0.0, 1.0); dim_spin.setSingleStep(0.05)
+        dim_spin.setValue(float(lights["dim_level"]))
+        form.addRow("Dim level (0-1)", dim_spin)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        form.addRow(buttons)
+        buttons.rejected.connect(dlg.reject)
+
+        result = {"saved": False}
+
+        def on_save():
+            proto = {
+                "name": name_edit.text().strip() or "protocol",
+                "trial": {"cap_seconds": cap_spin.value()},
+                "reset": {
+                    "return_to": return_combo.currentText(),
+                    "custom_xy": [cx_spin.value(), cy_spin.value()],
+                    "rotate": {
+                        "enabled": rot_enable.isChecked(),
+                        "steps": steps_combo.currentText(),
+                        "direction": dir_combo.currentText(),
+                        "num_rotations": "random" if num_random.isChecked() else num_spin.value(),
+                    },
+                    "lights": {
+                        "state": lights_combo.currentText(),
+                        "dim_level": dim_spin.value(),
+                    },
+                },
+            }
+            errs = protocol_mod.validate(protocol_mod.normalize(proto))
+            if errs:
+                QMessageBox.critical(dlg, "Invalid protocol", "\n".join(errs))
+                return
+            try:
+                path = protocol_mod.save(proto)
+            except Exception as e:
+                QMessageBox.critical(dlg, "Save failed", str(e))
+                return
+            self.__set_active_protocol(proto, path)
+            result["saved"] = True
+            dlg.accept()
+
+        buttons.accepted.connect(on_save)
+        dlg.exec_()
+        return result["saved"]
+
     def __on_start_click(self):
-        # Ask if New Session or New Trial        
+        # Ask if New Session or New Trial
         msg_box = QMessageBox(self)
         msg_box.setWindowTitle("Start Trial")
         msg_box.setText("What would you like to start?")
@@ -1186,6 +1483,24 @@ class MainWindow(QMainWindow):
         msg_box.exec_()
         
         if msg_box.clickedButton() == new_session_btn:
+            # Nag if no protocol is loaded/set; let the operator load/create one
+            # (same manager) or continue anyway.
+            if self.__active_protocol is None:
+                nag = QMessageBox(self)
+                nag.setWindowTitle("No Protocol")
+                nag.setIcon(QMessageBox.Question)
+                nag.setText("A protocol wasn't loaded or set. Do you want to continue?")
+                load_create_btn = nag.addButton("Load/Create Protocol", QMessageBox.ActionRole)
+                continue_btn = nag.addButton("Continue anyway", QMessageBox.AcceptRole)
+                nag.addButton(QMessageBox.Cancel)
+                nag.exec_()
+                if nag.clickedButton() == load_create_btn:
+                    self.__open_protocol_manager()
+                    if self.__active_protocol is None:
+                        return  # operator backed out without choosing one
+                elif nag.clickedButton() != continue_btn:
+                    return  # cancelled
+
             # New Session: ask for subject ID and create session folder
             subject_id, ok = QInputDialog.getText(
                 self,
@@ -1204,6 +1519,11 @@ class MainWindow(QMainWindow):
             if not os.path.exists(self.__session_folder):
                 os.makedirs(self.__session_folder)
                 rospy.loginfo(f"Created session folder: {self.__session_folder}")
+
+            # Freeze the protocol used for this session into the session folder
+            # so Load Session can restore it later.
+            self.__persist_protocol_to_session()
+            self.__session_log("session_start", f"subject={subject_id}")
 
             # Update GUI labels
             self.__subject_id_value_label.setText(subject_id)
@@ -1230,6 +1550,18 @@ class MainWindow(QMainWindow):
             self.__subject_id_value_label.setText(subject_id)
             self.__trial_num_value_label.setText(str(trial_count) if trial_count > 0 else "N/A")
 
+            # Restore the protocol this session was run with, if it was saved.
+            proto_path = os.path.join(session_path, "protocol.json")
+            protocol_note = "No protocol was saved with this session."
+            if os.path.isfile(proto_path):
+                try:
+                    self.__set_active_protocol(protocol_mod.load(proto_path), proto_path)
+                    protocol_note = f"Protocol: {self.__active_protocol['name']}"
+                    self.__session_log("session_load", f"protocol={self.__active_protocol['name']}")
+                except Exception as e:
+                    protocol_note = f"Protocol failed to load: {e}"
+                    self.logwarn(f"Could not load session protocol {proto_path}: {e}")
+
             # Count total feedings across all existing trial event logs
             total_fed = 0
             for entry in os.listdir(session_path):
@@ -1253,7 +1585,8 @@ class MainWindow(QMainWindow):
                 f"Loaded session: {folder_name}\n"
                 f"Subject ID: {subject_id}\n"
                 f"Trials completed: {trial_count}\n"
-                f"Total feedings: {total_fed}\n\n"
+                f"Total feedings: {total_fed}\n"
+                f"{protocol_note}\n\n"
                 f"Press Start → New Trial to begin the next trial."
             )
             return
@@ -1366,9 +1699,8 @@ class MainWindow(QMainWindow):
             self.__trial_popup.close()
             self.__trial_popup = None
 
-        self.__dim_lights(0)
-        self.__log_event("light_control", f"Brightness set to 0/255")
-        self.__lights_slider.setValue(0)
+        # Lights on reset: protocol-driven (off/on/dim), default off.
+        self.__apply_reset_lights()
 
         self.__motor_set_mode("idle")
         self.__motor_set_speed(1.0)
@@ -1393,6 +1725,101 @@ class MainWindow(QMainWindow):
                 self.__go_home_enable(False)
             except Exception as e:
                 self.logwarn(f"Failed disabling go_home: {e}")
+
+        # Protocol-driven return-to-position, then rotation. Physical moves, so
+        # run after the trial is fully stopped.
+        self.__apply_reset_return()
+        self.__apply_reset_rotation()
+
+    def __reset_cfg(self, *keys):
+        """Read a reset.* value from the active protocol, falling back to
+        defaults when no protocol is loaded."""
+        node = (self.__active_protocol or protocol_mod.default_protocol())["reset"]
+        for k in keys:
+            node = node[k]
+        return node
+
+    def __apply_reset_lights(self):
+        """Set lights per protocol reset.lights (off/on/dim). Mirrors the GUI
+        0..255 brightness scale used elsewhere."""
+        state = self.__reset_cfg("lights", "state")
+        if state == "on":
+            brightness = 255
+        elif state == "dim":
+            brightness = int(round(self.__reset_cfg("lights", "dim_level") * 255))
+        else:  # off
+            brightness = 0
+        if self.__dim_lights is not None:
+            try:
+                self.__dim_lights(brightness)
+            except Exception as e:
+                self.logwarn(f"Failed setting lights on reset: {e}")
+        self.__log_event("light_control", f"Brightness set to {brightness}/255 (reset:{state})")
+        self.__session_log("reset_lights", f"state={state} brightness={brightness}")
+        self.__lights_slider.setValue(1 if brightness > 0 else 0)
+
+    def __apply_reset_return(self):
+        """Return the robot to the configured position. 'center' uses the
+        existing go_home behavior; 'random' is a future feature; 'manual' leaves
+        the robot where it is; 'custom' is best-effort toward custom_xy."""
+        where = self.__reset_cfg("return_to")
+        if where == "manual":
+            return
+        if where in ("center", "custom", "random"):
+            if where == "random":
+                self.logwarn("reset return_to 'random' not implemented yet; using center")
+            # custom_xy target is logged; go_home currently only supports center.
+            if where == "custom":
+                self.logwarn("reset return_to 'custom' not fully supported; using go_home center")
+            if self.__go_home_enable is not None:
+                try:
+                    self.__go_home_enable(True)
+                    self.__log_event("reset_return", f"Return-to {where} via go_home")
+                    self.__session_log("reset_return", f"where={where}")
+                except Exception as e:
+                    self.logwarn(f"Failed return-to-{where}: {e}")
+
+    def __apply_reset_rotation(self):
+        """Spin the robot per protocol reset.rotate, open-loop and timed. Also
+        feeds the commanded rotation into the camera-align tracker so the
+        recorded video counter-rotates to stay room-aligned."""
+        rot = self.__reset_cfg("rotate")
+        if not rot.get("enabled"):
+            return
+        import random
+        step_deg = protocol_mod.STEP_DEGREES[rot["steps"]]
+        n = rot["num_rotations"]
+        if n == "random":
+            n = random.randint(1, 4)
+        direction = rot["direction"]
+        if direction == "random":
+            direction = random.choice(("cw", "ccw"))
+        total_deg = step_deg * n
+        sign = 1.0 if direction == "cw" else -1.0
+
+        # Open-loop: command a constant rotate velocity for a computed duration.
+        # NOTE: duration derives from __reset_rotate_speed (deg/s); calibrate on
+        # hardware. A closed-loop turn would need heading feedback we don't have.
+        duration = total_deg / max(self.__reset_rotate_speed, 1e-3)
+        self.__log_event("reset_rotation",
+                         f"{direction} {n}x{rot['steps']} ({total_deg:.0f} deg, ~{duration:.1f}s)")
+        self.__session_log("reset_rotation",
+                           f"{direction} {n}x{rot['steps']} {total_deg:.0f}deg")
+
+        rotate_pub = rospy.Publisher('motor_control/rotate', Float32, queue_size=1)
+        rospy.sleep(0.1)  # let the connection establish
+
+        def spin():
+            end = time.time() + duration
+            rate = rospy.Rate(20)
+            while time.time() < end and not rospy.is_shutdown():
+                rotate_pub.publish(Float32(sign * self.__reset_rotate_cmd))
+                rate.sleep()
+            rotate_pub.publish(Float32(0.0))
+            # Update camera alignment on the GUI thread's next tick.
+            self.__track_commanded_rotation(sign * total_deg)
+
+        threading.Thread(target=spin, daemon=True).start()
 
     def __spawn_sidebyside_batch(self):
         """Spawn one detached batch worker at GUI close that builds side-by-side

@@ -46,6 +46,16 @@ ROOM_CAMERA_NATIVE_SHAPE: [2560, 2560]    # native sensor resolution
 ROOM_FLOOR_MAP_SHAPE:     [5000, 5000]
 ROOM_MAP_FRAME_SHAPE:     &room_map_shape    [1000, 1000]
 FOMA_CAMERA_FRAME_SHAPE:  &foma_camera_shape  [640, 640]
+# Rotation (deg CW) baked into fish_camera frames. 90 reproduces the historical
+# np.rot90(k=3) recorded stream byte-for-byte (fish detection + recording both
+# read this same rotated stream, so overlays stay aligned). The GUI overrides it
+# live via fish_camera/set_rotation = manual mount offset + commanded body
+# rotation, so the recorded foma_video can be room-aligned from the GUI instead
+# of only in the post-close side-by-side worker.
+FOMA_VIDEO_ROTATION_DEG: 90
+# Open-loop reset-rotation calibration (used by the GUI to time robot spins).
+RESET_ROTATE_DEG_PER_SEC: 45.0
+RESET_ROTATE_CMD: 1.0
 
 # ---------- Writer node params (loaded into node-private namespace) ----------
 csv_writer_foma_location:

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import rospy
 from sensor_msgs.msg import CompressedImage
+from std_msgs.msg import Float32
 from abstract_node import AbstractNode
 import numpy as np
 import cv2
@@ -12,6 +13,16 @@ class VideoCameraNode(AbstractNode):
         super().__init__('fish_camera', 'Fish camera')
 
         self.pub = rospy.Publisher('fish_camera/image', CompressedImage, queue_size=10, tcp_nodelay=True)
+
+        # Rotation (degrees CW) baked into every published/recorded frame so the
+        # video written to disk is already room-aligned. Default 90 reproduces
+        # the historical np.rot90(k=3) behavior exactly. The GUI adjusts it live
+        # via fish_camera/set_rotation = manual mount offset + cumulative
+        # commanded body rotation. Only multiples of 90 are applied (lossless
+        # np.rot90); other values snap to the nearest 90.
+        self._rotation_deg = float(rospy.get_param('/FOMA_VIDEO_ROTATION_DEG', 90.0))
+        rospy.Subscriber('fish_camera/set_rotation', Float32,
+                         self._on_set_rotation, queue_size=1)
 
         self.cam = Picamera2()
 
@@ -43,8 +54,10 @@ class VideoCameraNode(AbstractNode):
                 job = self.cam.capture_array(name="lores", wait=False)
                 frame = job.get_result(timeout=1.0)  # RGB888 (H,W,3)
 
-                # Rotate 270° (k=3) to match your previous behavior.
-                frame = np.rot90(frame, k=3)
+                # Rotate by the GUI-configured angle (nearest 90°, lossless).
+                k = int(round(self._rotation_deg / 90.0)) % 4
+                if k:
+                    frame = np.rot90(frame, k=-k)  # np.rot90 is CCW; negate for CW
 
                 ok, buf = cv2.imencode(".jpg", frame, self._jpeg_params)
                 if not ok:
@@ -62,6 +75,11 @@ class VideoCameraNode(AbstractNode):
                 self.logerr(f"Error capturing/publishing frame: {e}")
 
             rate.sleep()
+
+    def _on_set_rotation(self, msg):
+        """GUI-driven rotation update (degrees CW). Applied on the next frame."""
+        self._rotation_deg = float(msg.data)
+        self.loginfo(f"Fish camera rotation set to {self._rotation_deg:.0f} deg CW")
 
     def _on_shutdown(self):
         self.loginfo("Shutting down camera")
