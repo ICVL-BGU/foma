@@ -6,6 +6,8 @@ import rospy
 import cv2
 import numpy as np
 import csv
+import json
+import re
 import os
 import datetime
 import math
@@ -35,6 +37,12 @@ from PyQt5.QtWidgets import (
     QInputDialog,
     QPlainTextEdit,
     QHBoxLayout,
+    QComboBox,
+    QDoubleSpinBox,
+    QSpinBox,
+    QFormLayout,
+    QListWidget,
+    QDialogButtonBox,
     )
 
 # ROS imports
@@ -52,6 +60,7 @@ from foma.srv import Check, Write, Float, String, GoTo
 from foma.msg import FomaLocation, TrialEvent
 from etc import jpeg
 from etc import room_mapping
+from etc import protocol as protocol_mod
 from etc.gl_image_widget import GLImageWidget
 
 class MainWindow(QMainWindow):
@@ -68,6 +77,7 @@ class MainWindow(QMainWindow):
     rotate_result_signal = pyqtSignal(str)
     heading_hold_auto_signal = pyqtSignal(bool)
     go_home_result_signal = pyqtSignal(str)
+    fish_fed_signal = pyqtSignal()
 
     # Dead-man: an un-refreshed jog intent expires after this.
     JOG_HOLD_S = 0.5
@@ -99,6 +109,7 @@ class MainWindow(QMainWindow):
         self.rotate_result_signal.connect(self.__update_rotate_result)
         self.heading_hold_auto_signal.connect(self.__update_heading_hold_auto)
         self.go_home_result_signal.connect(self.__update_go_home_result)
+        self.fish_fed_signal.connect(self.__on_fish_fed)
         # Latched state topics are subscribed only now: a latched message
         # that arrives before its signal is connected would be lost.
         rospy.Subscriber('motor_control/heading_hold_enabled', Bool,
@@ -107,6 +118,10 @@ class MainWindow(QMainWindow):
                          lambda m: self.heading_hold_auto_signal.emit(m.data), queue_size=1)
         rospy.Subscriber('go_home/result', StringMsg,
                          lambda m: self.go_home_result_signal.emit(str(m.data)), queue_size=5)
+
+        # Push the initial camera rotation once the camera node has had time to
+        # subscribe, so the recorded video starts at the configured alignment.
+        QTimer.singleShot(2000, self.__publish_camera_rotation)
 
         # Latest-frame refs; written by ROS subscriber threads, read by the
         # display timer on the GUI thread. ndarray ref assignment is atomic
@@ -222,6 +237,27 @@ class MainWindow(QMainWindow):
         self.__trial_folder = None
         self.__last_trial_duration = ""
 
+        # Experiment protocol (loaded from ~/foma_protocols/*.json). None until
+        # the operator loads or creates one; New Session nags if still None.
+        self.__active_protocol = None
+        # True once a feed ended the fish's control in this trial: nothing
+        # hands the drive back to the fish until the next trial starts.
+        self.__fish_done = False
+        self.__reset_steps = []             # protocol reset: pending steps
+        self.__reset_step_running = None    # 'return' | 'rotate' | None
+        self.__active_protocol_path = None
+
+        # Camera-to-room alignment (deg CW), baked into the recorded foma_video
+        # by video_camera_node. Two summed parts:
+        #   __cam_align_offset  = manual mounting offset (operator "Align" control)
+        #   __cam_heading       = cumulative COMMANDED body rotation (reset spins),
+        #                         so the video counter-rotates to stay room-aligned.
+        # Manual drift-correction fixes are intentionally NOT tracked here.
+        self.__cam_align_offset = float(rospy.get_param('/FOMA_VIDEO_ROTATION_DEG', 90.0))
+        self.__cam_heading = 0.0
+        self.__video_turn_sign = -1.0 if float(rospy.get_param('/FOMA_VIDEO_TURN_SIGN', -1)) < 0 else 1.0
+
+
         # Trial timer
         self.__trial_cap_default = 600  # default trial cap = 10 minutes
         self.__trial_cap_seconds = self.__trial_cap_default
@@ -268,6 +304,9 @@ class MainWindow(QMainWindow):
         self.__BL_layout.addWidget(self.__rotate_button, 1, 5, alignment=Qt.AlignCenter)
         self.__BL_layout.addWidget(self.__go_door_button, 0, 6, alignment=Qt.AlignCenter)
         self.__BL_layout.addWidget(self.__heading_hold_button, 1, 6, alignment=Qt.AlignCenter)
+        self.__BL_layout.addWidget(self.__protocol_button, 0, 7, alignment=Qt.AlignCenter)
+        self.__BL_layout.addWidget(self.__protocol_name_label, 1, 7, alignment=Qt.AlignCenter)
+        self.__BL_layout.addWidget(self.__align_group, 0, 8, 2, 1, alignment=Qt.AlignCenter)
 
         self.__BL_widget = QFrame()
         self.__BL_widget.setFrameStyle(QFrame.Shape.Box | QFrame.Shadow.Raised)
@@ -479,6 +518,33 @@ class MainWindow(QMainWindow):
         self.__room_display_group = QGroupBox("Top-Right Display")
         self.__room_display_group.setLayout(room_display_layout)
 
+        # Protocol manager button (top-level: load/create/edit/save protocols)
+        self.__protocol_button = QPushButton("Protocol")
+        self.__protocol_button.setMaximumHeight(50)
+        self.__protocol_button.clicked.connect(self.__open_protocol_manager)
+
+        # Active-protocol name label
+        self.__protocol_name_label = QLabel("Protocol: (none)")
+        self.__protocol_name_label.setAlignment(Qt.AlignHCenter)
+
+        # Manual camera-align control: nudges the mounting offset by 90 deg CW.
+        # Baked into the recorded foma_video via fish_camera/set_rotation.
+        self.__align_ccw_button = QPushButton("⟲ Align")
+        self.__align_ccw_button.setMaximumHeight(50)
+        self.__align_ccw_button.setToolTip("Rotate FOMA camera 90° CCW (recorded video)")
+        self.__align_ccw_button.clicked.connect(lambda: self.__nudge_camera_align(-90))
+
+        self.__align_cw_button = QPushButton("Align ⟳")
+        self.__align_cw_button.setMaximumHeight(50)
+        self.__align_cw_button.setToolTip("Rotate FOMA camera 90° CW (recorded video)")
+        self.__align_cw_button.clicked.connect(lambda: self.__nudge_camera_align(90))
+
+        align_layout = QHBoxLayout()
+        align_layout.addWidget(self.__align_ccw_button)
+        align_layout.addWidget(self.__align_cw_button)
+        self.__align_group = QGroupBox("Camera Align")
+        self.__align_group.setLayout(align_layout)
+
     def __init_data_widgets(self):
         # Subject ID label init
         self.__subject_id_text_label = QLabel("Subject ID:")
@@ -590,7 +656,10 @@ class MainWindow(QMainWindow):
         rospy.Subscriber("control/mode", StringMsg,
                          lambda m: setattr(self, '_MainWindow__control_mode', m.data))
         self.__event_pub = rospy.Publisher('trial_events', TrialEvent, queue_size=100)
-        
+        # Live camera rotation (deg CW) -> video_camera_node bakes it into the
+        # published/recorded foma_video so the disk video is room-aligned.
+        self.__cam_rotation_pub = rospy.Publisher('fish_camera/set_rotation', Float32, queue_size=1, latch=True)
+
         # Writer services - one for each writer node
         self.__writer_services = [
             rospy.ServiceProxy('csv_writer_foma_location/write', Write),
@@ -604,6 +673,7 @@ class MainWindow(QMainWindow):
         ]
         
     def __init_manual_control_window(self):
+        self.__cancel_reset_sequence("operator opened manual control")
         self.__motor_set_mode("manual")
         # Take control from the joystick too, or both drive at once.
         self.__control_mode_pub.publish(StringMsg("manual"))
@@ -631,7 +701,7 @@ class MainWindow(QMainWindow):
         self.__manual_control_window.setWindowModality(Qt.ApplicationModal)
 
         def on_close(event):
-            if self.__ongoing_trial:
+            if self.__ongoing_trial and not self.__fish_done:
                 self.__motor_set_mode("trial")
                 self.__control_mode_pub.publish(StringMsg("trial"))
             else:
@@ -778,6 +848,7 @@ class MainWindow(QMainWindow):
 
     def __update_feeder_status(self, msg: TriggerResponse):
         if msg.success:
+            self.fish_fed_signal.emit()     # GUI thread: maybe end fish control
             try:
                 times_fed = int(self.__times_fed_value_label.text()) if self.__times_fed_value_label.text() != "N/A" else 0
                 times_fed += 1
@@ -830,6 +901,18 @@ class MainWindow(QMainWindow):
         # foma/Float's response has no message field, hence rotate/result.
         if text in ("", "idle"):
             return
+        # "<status>: <req> deg requested, <ach> achieved ...": the recorded
+        # fish video counter-rotates by what the body really turned
+        # (rotation sign: + = CCW, as quarter turns).
+        m = re.match(r"(\w+): ([-+\d.]+) deg requested, ([-+\d.]+) achieved", text)
+        if m:
+            achieved = float(m.group(3))
+            if abs(achieved) > 1.0:
+                self.__track_commanded_rotation(-achieved)
+            if m.group(1) == "cancelled":
+                self.__cancel_reset_sequence("rotation cancelled")
+            else:
+                self.__reset_step_ended("rotate")
         self.__rotate_button.setToolTip(text)
         self.__log_event("rotate_result", text)
         if text.startswith("success"):
@@ -839,6 +922,7 @@ class MainWindow(QMainWindow):
 
     def __on_rotate_click(self):
         """Start a turn, or stop the one in progress."""
+        self.__cancel_reset_sequence("operator used Rotate")
         if self.__rotate_quarter_turns is None:
             self.logwarn("Rotate service not available")
             return
@@ -890,6 +974,7 @@ class MainWindow(QMainWindow):
 
     def __start_go_home(self):
         """Toggle go home — starts if idle, stops if already running."""
+        self.__cancel_reset_sequence("operator used Go Home")
         if self.__go_home_enable is None:
             self.logwarn("GoHome service not available")
             return
@@ -931,6 +1016,12 @@ class MainWindow(QMainWindow):
         """How a Go To / Go Home ended. A failure is shown, not only logged."""
         parts = text.split(' ', 2)
         status = parts[1] if len(parts) > 1 else ''
+        # A protocol reset continues after its return step, unless the
+        # operator stopped it. Short delay: rotate must first see Go Home end.
+        if status == 'cancelled':
+            self.__cancel_reset_sequence("return stopped")
+        else:
+            QTimer.singleShot(500, lambda: self.__reset_step_ended("return"))
         if status in ('success', 'cancelled'):
             self.statusBar().showMessage(text, 5000)
             return
@@ -1017,6 +1108,7 @@ class MainWindow(QMainWindow):
 
     def __start_go_to(self, x, y, name=''):
         """Show the clamped target on the room image, ask, then drive."""
+        self.__cancel_reset_sequence("operator used Go To")
         if self.__go_to is None:
             self.logwarn("Go To service not available")
             return
@@ -1070,13 +1162,34 @@ class MainWindow(QMainWindow):
             self.__goto_target_px = None
             self.__return_drive_to_fish()
 
+    def __on_fish_fed(self):
+        """A feed while the fish drives = the fish reached its target: the
+        trial's goal is done, so the program takes the drive back. Only when
+        the fish has it (not the joystick, manual window, Go To/Home)."""
+        fish_drives = (self.__ongoing_trial and not self.__fish_done
+                       and self.__control_mode in (None, "trial")
+                       and self.__manual_control_window is None
+                       and not self.__go_home_active and not self.__goto_in_trial
+                       and not self.__rotate_active)
+        if not fish_drives:
+            return
+        self.__fish_done = True
+        if self.__motor_set_mode is not None:
+            self.__motor_set_mode("idle")
+        self.__control_mode_pub.publish(StringMsg("idle"))
+        self.__motor_control_vector.publish(Vector3(0, 0, 0))
+        self.__log_event("fish_control_end", "Feed while the fish drove: target reached, "
+                                             "program has control")
+        self.statusBar().showMessage("Fed: target reached - the fish no longer drives. "
+                                     "Press Reset to finish the trial.", 15000)
+
     def __return_drive_to_fish(self):
         """After a Go To in a trial, give the fish the drive back, unless the
         trial was paused or reset, or the controller took over meanwhile."""
         if not self.__goto_in_trial:
             return
         self.__goto_in_trial = False
-        if self.__ongoing_trial and self.__control_mode != "joystick":
+        if self.__ongoing_trial and self.__control_mode != "joystick" and not self.__fish_done:
             self.__motor_set_mode("trial")
             self.__log_event("go_to_end", "fish drives again")
 
@@ -1777,8 +1890,243 @@ class MainWindow(QMainWindow):
 
         return latest_path, subject_id, trial_count
 
+    # ---------------------- camera alignment / rotation --------------------
+    def __publish_camera_rotation(self):
+        """Push the current total rotation (manual offset + commanded heading)
+        to video_camera_node so the recorded foma_video stays room-aligned."""
+        total = (self.__cam_align_offset + self.__cam_heading) % 360
+        try:
+            self.__cam_rotation_pub.publish(Float32(total))
+        except Exception as e:
+            self.logwarn(f"Failed publishing camera rotation: {e}")
+        return total
+
+    def __nudge_camera_align(self, delta_deg):
+        """Operator manual mounting-offset adjustment (±90)."""
+        self.__cam_align_offset = (self.__cam_align_offset + delta_deg) % 360
+        total = self.__publish_camera_rotation()
+        self.__log_event("camera_align", f"Manual align offset -> {self.__cam_align_offset:.0f} deg (total {total:.0f})")
+        self.__session_log("camera_align", f"offset={self.__cam_align_offset:.0f} total={total:.0f}")
+
+    def __track_commanded_rotation(self, delta_deg):
+        """Record a deliberate body rotation so the video counter-rotates to keep
+        room alignment. delta_deg > 0 == CW body turn."""
+        # Which way the picture must turn depends on whether the camera looks
+        # down at the tank or up through it (mirrored): FOMA_VIDEO_TURN_SIGN.
+        self.__cam_heading = (self.__cam_heading + self.__video_turn_sign * delta_deg) % 360
+        self.__publish_camera_rotation()
+
+    # ---------------------- protocol management ----------------------------
+    def __session_log(self, event_type, details=""):
+        """Append an event to a session-level CSV. Unlike __log_event (which
+        only lands in a trial CSV while event_writer is subscribed), this
+        captures pre-trial / between-trial events (protocol load, camera align,
+        reset actions) for the whole session."""
+        if not self.__session_folder:
+            return
+        try:
+            path = os.path.join(self.__session_folder, "session_events.csv")
+            new = not os.path.isfile(path)
+            with open(path, "a", newline="") as f:
+                w = csv.writer(f)
+                if new:
+                    w.writerow(["stamp", "event_type", "details"])
+                w.writerow([datetime.datetime.now().isoformat(timespec="seconds"),
+                            event_type, details])
+        except Exception as e:
+            self.logwarn(f"session_log failed: {e}")
+
+    def __persist_protocol_to_session(self):
+        """Freeze the active protocol (or the defaults, if none) into
+        <session>/protocol.json so Load Session can restore it."""
+        if not self.__session_folder:
+            return
+        proto = self.__active_protocol or protocol_mod.default_protocol()
+        try:
+            with open(os.path.join(self.__session_folder, "protocol.json"), "w") as f:
+                json.dump(protocol_mod.normalize(proto), f, indent=2)
+        except Exception as e:
+            self.logwarn(f"Could not persist protocol to session: {e}")
+
+    def __update_protocol_label(self):
+        name = self.__active_protocol["name"] if self.__active_protocol else "(none)"
+        self.__protocol_name_label.setText(f"Protocol: {name}")
+
+    def __set_active_protocol(self, proto, path):
+        self.__active_protocol = protocol_mod.normalize(proto)
+        self.__active_protocol_path = path
+        # Apply trial cap immediately so the timer uses the protocol value.
+        cap = int(self.__active_protocol["trial"]["cap_seconds"])
+        self.__trial_cap_default = cap
+        self.__trial_cap_seconds = cap
+        self.__update_protocol_label()
+        self.__log_event("protocol_loaded", f"{self.__active_protocol['name']} ({path})")
+        self.__session_log("protocol_loaded", f"{self.__active_protocol['name']} ({path})")
+
+    def __open_protocol_manager(self):
+        """Top-level protocol menu: Load / New / Edit active / from an existing."""
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Experiment Protocols")
+        dlg.setMinimumWidth(360)
+        v = QVBoxLayout(dlg)
+
+        v.addWidget(QLabel(f"Folder: {protocol_mod.PROTOCOL_DIR}"))
+        listw = QListWidget()
+        items = protocol_mod.list_protocols()
+        for name, path in items:
+            listw.addItem(name)
+        v.addWidget(listw)
+
+        btn_row = QHBoxLayout()
+        load_btn = QPushButton("Load")
+        new_btn = QPushButton("New")
+        edit_btn = QPushButton("Edit")
+        for b in (load_btn, new_btn, edit_btn):
+            btn_row.addWidget(b)
+        v.addLayout(btn_row)
+        close_box = QDialogButtonBox(QDialogButtonBox.Close)
+        close_box.rejected.connect(dlg.reject)
+        v.addWidget(close_box)
+
+        def selected_path():
+            row = listw.currentRow()
+            return items[row][1] if 0 <= row < len(items) else None
+
+        def do_load():
+            path = selected_path()
+            if path is None:
+                QMessageBox.warning(dlg, "No selection", "Select a protocol to load.")
+                return
+            try:
+                proto = protocol_mod.load(path)
+            except Exception as e:
+                QMessageBox.critical(dlg, "Load failed", str(e))
+                return
+            self.__set_active_protocol(proto, path)
+            dlg.accept()
+
+        def do_new():
+            if self.__edit_protocol_dialog(protocol_mod.default_protocol()):
+                dlg.accept()
+
+        def do_edit():
+            path = selected_path()
+            base = None
+            if path is not None:
+                try:
+                    base = protocol_mod.load(path)
+                except Exception as e:
+                    QMessageBox.critical(dlg, "Load failed", str(e))
+                    return
+            elif self.__active_protocol is not None:
+                base = self.__active_protocol
+            else:
+                base = protocol_mod.default_protocol()
+            if self.__edit_protocol_dialog(base):
+                dlg.accept()
+
+        load_btn.clicked.connect(do_load)
+        new_btn.clicked.connect(do_new)
+        edit_btn.clicked.connect(do_edit)
+        dlg.exec_()
+
+    def __edit_protocol_dialog(self, base):
+        """Form to create/tweak a protocol. On accept, saves to disk (overwrite
+        or save-as via the name field) and makes it the active protocol.
+        Returns True if a protocol was saved+activated."""
+        base = protocol_mod.normalize(base)
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Edit Protocol")
+        form = QFormLayout(dlg)
+
+        name_edit = QLineEdit(base["name"])
+        form.addRow("Name", name_edit)
+
+        cap_spin = QSpinBox(); cap_spin.setRange(1, 24 * 3600)
+        cap_spin.setValue(int(base["trial"]["cap_seconds"]))
+        form.addRow("Trial cap (s)", cap_spin)
+
+        return_combo = QComboBox(); return_combo.addItems(protocol_mod.RETURN_TO_CHOICES)
+        return_combo.setCurrentText(base["reset"]["return_to"])
+        form.addRow("Return to", return_combo)
+
+        cx_spin = QDoubleSpinBox(); cx_spin.setRange(0.0, 1.0); cx_spin.setSingleStep(0.01)
+        cy_spin = QDoubleSpinBox(); cy_spin.setRange(0.0, 1.0); cy_spin.setSingleStep(0.01)
+        cx_spin.setValue(float(base["reset"]["custom_xy"][0]))
+        cy_spin.setValue(float(base["reset"]["custom_xy"][1]))
+        custom_row = QHBoxLayout(); custom_row.addWidget(cx_spin); custom_row.addWidget(cy_spin)
+        custom_w = QWidget(); custom_w.setLayout(custom_row)
+        form.addRow("Custom x,y", custom_w)
+
+        rot = base["reset"]["rotate"]
+        rot_enable = QCheckBox("Rotate on reset"); rot_enable.setChecked(bool(rot["enabled"]))
+        form.addRow(rot_enable)
+        steps_combo = QComboBox(); steps_combo.addItems(protocol_mod.ROTATE_STEPS_CHOICES)
+        steps_combo.setCurrentText(rot["steps"])
+        form.addRow("Rotate steps", steps_combo)
+        dir_combo = QComboBox(); dir_combo.addItems(protocol_mod.ROTATE_DIR_CHOICES)
+        dir_combo.setCurrentText(rot["direction"])
+        form.addRow("Rotate direction", dir_combo)
+        num_random = QCheckBox("Random count"); num_random.setChecked(rot["num_rotations"] == "random")
+        num_spin = QSpinBox(); num_spin.setRange(1, 100)
+        num_spin.setValue(rot["num_rotations"] if isinstance(rot["num_rotations"], int) else 1)
+        num_row = QHBoxLayout(); num_row.addWidget(num_spin); num_row.addWidget(num_random)
+        num_w = QWidget(); num_w.setLayout(num_row)
+        form.addRow("Num rotations", num_w)
+
+        lights = base["reset"]["lights"]
+        lights_combo = QComboBox(); lights_combo.addItems(protocol_mod.LIGHTS_STATE_CHOICES)
+        lights_combo.setCurrentText(lights["state"])
+        form.addRow("Lights on reset", lights_combo)
+        dim_spin = QDoubleSpinBox(); dim_spin.setRange(0.0, 1.0); dim_spin.setSingleStep(0.05)
+        dim_spin.setValue(float(lights["dim_level"]))
+        form.addRow("Dim level (0-1)", dim_spin)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        form.addRow(buttons)
+        buttons.rejected.connect(dlg.reject)
+
+        result = {"saved": False}
+
+        def on_save():
+            proto = {
+                "name": name_edit.text().strip() or "protocol",
+                "trial": {"cap_seconds": cap_spin.value()},
+                "reset": {
+                    "return_to": return_combo.currentText(),
+                    "custom_xy": [cx_spin.value(), cy_spin.value()],
+                    "rotate": {
+                        "enabled": rot_enable.isChecked(),
+                        "steps": steps_combo.currentText(),
+                        "direction": dir_combo.currentText(),
+                        "num_rotations": "random" if num_random.isChecked() else num_spin.value(),
+                    },
+                    "lights": {
+                        "state": lights_combo.currentText(),
+                        "dim_level": dim_spin.value(),
+                    },
+                },
+            }
+            errs = protocol_mod.validate(protocol_mod.normalize(proto))
+            if errs:
+                QMessageBox.critical(dlg, "Invalid protocol", "\n".join(errs))
+                return
+            try:
+                path = protocol_mod.save(proto)
+            except Exception as e:
+                QMessageBox.critical(dlg, "Save failed", str(e))
+                return
+            self.__set_active_protocol(proto, path)
+            result["saved"] = True
+            dlg.accept()
+
+        buttons.accepted.connect(on_save)
+        dlg.exec_()
+        return result["saved"]
+
     def __on_start_click(self):
-        # Ask if New Session or New Trial        
+        self.__cancel_reset_sequence("trial started")
+        # Ask if New Session or New Trial
         msg_box = QMessageBox(self)
         msg_box.setWindowTitle("Start Trial")
         msg_box.setText("What would you like to start?")
@@ -1789,6 +2137,24 @@ class MainWindow(QMainWindow):
         msg_box.exec_()
         
         if msg_box.clickedButton() == new_session_btn:
+            # Nag if no protocol is loaded/set; let the operator load/create one
+            # (same manager) or continue anyway.
+            if self.__active_protocol is None:
+                nag = QMessageBox(self)
+                nag.setWindowTitle("No Protocol")
+                nag.setIcon(QMessageBox.Question)
+                nag.setText("A protocol wasn't loaded or set. Do you want to continue?")
+                load_create_btn = nag.addButton("Load/Create Protocol", QMessageBox.ActionRole)
+                continue_btn = nag.addButton("Continue anyway", QMessageBox.AcceptRole)
+                nag.addButton(QMessageBox.Cancel)
+                nag.exec_()
+                if nag.clickedButton() == load_create_btn:
+                    self.__open_protocol_manager()
+                    if self.__active_protocol is None:
+                        return  # operator backed out without choosing one
+                elif nag.clickedButton() != continue_btn:
+                    return  # cancelled
+
             # New Session: ask for subject ID and create session folder
             subject_id, ok = QInputDialog.getText(
                 self,
@@ -1807,6 +2173,11 @@ class MainWindow(QMainWindow):
             if not os.path.exists(self.__session_folder):
                 os.makedirs(self.__session_folder)
                 rospy.loginfo(f"Created session folder: {self.__session_folder}")
+
+            # Freeze the protocol used for this session into the session folder
+            # so Load Session can restore it later.
+            self.__persist_protocol_to_session()
+            self.__session_log("session_start", f"subject={subject_id}")
 
             # Update GUI labels
             self.__subject_id_value_label.setText(subject_id)
@@ -1836,6 +2207,18 @@ class MainWindow(QMainWindow):
             self.__trial_folder = last if os.path.isdir(last) else None
             self.__last_trial_duration = ""
             self.__notes_button.setDisabled(self.__trial_folder is None)
+
+            # Restore the protocol this session was run with, if it was saved.
+            proto_path = os.path.join(session_path, "protocol.json")
+            protocol_note = "No protocol was saved with this session."
+            if os.path.isfile(proto_path):
+                try:
+                    self.__set_active_protocol(protocol_mod.load(proto_path), proto_path)
+                    protocol_note = f"Protocol: {self.__active_protocol['name']}"
+                    self.__session_log("session_load", f"protocol={self.__active_protocol['name']}")
+                except Exception as e:
+                    protocol_note = f"Protocol failed to load: {e}"
+                    self.logwarn(f"Could not load session protocol {proto_path}: {e}")
 
             # Count total feedings across all existing trial event logs
             total_fed = 0
@@ -1869,7 +2252,8 @@ class MainWindow(QMainWindow):
                 f"Loaded session: {folder_name}\n"
                 f"Subject ID: {subject_id}\n"
                 f"Trials completed: {trial_count}\n"
-                f"Total feedings: {total_fed}\n\n"
+                f"Total feedings: {total_fed}\n"
+                f"{protocol_note}\n\n"
                 f"Press Start → New Trial to begin the next trial."
             )
             return
@@ -1902,6 +2286,7 @@ class MainWindow(QMainWindow):
             except Exception as e:
                 self.logwarn(f"Failed disabling go_home: {e}")
 
+        self.__fish_done = False            # new trial: the fish drives again
         self.__ongoing_trial = True
         
         # Call all writer services with trial folder path
@@ -1934,8 +2319,13 @@ class MainWindow(QMainWindow):
         self.__notes_button.setDisabled(False)
 
         self.__ongoing_trial = True
-        self.__control_mode_pub.publish(StringMsg("trial"))
-        self.__motor_set_mode("trial")
+        if self.__fish_done:
+            # The fish already reached its target in this trial (fed).
+            self.__motor_set_mode("idle")
+            self.__control_mode_pub.publish(StringMsg("idle"))
+        else:
+            self.__control_mode_pub.publish(StringMsg("trial"))
+            self.__motor_set_mode("trial")
         # Pause set the speed to 0: without this the fish cannot drive.
         if self.__motor_set_speed is not None:
             self.__motor_set_speed(1.0)
@@ -2008,9 +2398,8 @@ class MainWindow(QMainWindow):
             self.__trial_popup.close()
             self.__trial_popup = None
 
-        self.__dim_lights(0)
-        self.__log_event("light_control", f"Brightness set to 0/255")
-        self.__lights_slider.setValue(0)
+        # Lights on reset: protocol-driven (off/on/dim), default off.
+        self.__apply_reset_lights()
 
         self.__cancel_rotation("trial reset")
         self.__motor_set_mode("idle")
@@ -2038,6 +2427,10 @@ class MainWindow(QMainWindow):
                 self.__go_home_enable(False)
             except Exception as e:
                 self.logwarn(f"Failed disabling go_home: {e}")
+
+        # Protocol reset: return to position, then rotate (physical moves,
+        # after the trial is fully stopped). Runs while the notes dialog is open.
+        self.__start_reset_sequence()
 
         # Optional free-text note, saved into this trial's folder
         self.__open_trial_notes()
@@ -2129,6 +2522,144 @@ class MainWindow(QMainWindow):
                 writer.writerows(rows)
         except Exception as e:
             QMessageBox.warning(self, "Notes", f"Could not update session_notes.csv:\n{e}")
+
+    def __reset_cfg(self, *keys):
+        """Read a reset.* value from the active protocol, falling back to
+        defaults when no protocol is loaded."""
+        node = (self.__active_protocol or protocol_mod.default_protocol())["reset"]
+        for k in keys:
+            node = node[k]
+        return node
+
+    def __apply_reset_lights(self):
+        """Set lights per protocol reset.lights (off/on/dim). Mirrors the GUI
+        0..255 brightness scale used elsewhere."""
+        state = self.__reset_cfg("lights", "state")
+        if state == "on":
+            brightness = 255
+        elif state == "dim":
+            brightness = int(round(self.__reset_cfg("lights", "dim_level") * 255))
+        else:  # off
+            brightness = 0
+        if self.__dim_lights is not None:
+            try:
+                self.__dim_lights(brightness)
+            except Exception as e:
+                self.logwarn(f"Failed setting lights on reset: {e}")
+        self.__log_event("light_control", f"Brightness set to {brightness}/255 (reset:{state})")
+        self.__session_log("reset_lights", f"state={state} brightness={brightness}")
+        self.__lights_slider.setValue(1 if brightness > 0 else 0)
+
+    # ---- protocol reset sequence: return -> rotate -> done -----------------
+    # Go Home / Go To and the quarter turn cannot run at once (each cancels or
+    # refuses the other), so they run one after the other, driven by
+    # go_home/enabled and rotate/active turning False.
+
+    def __start_reset_sequence(self):
+        self.__reset_steps = []
+        where = self.__reset_cfg("return_to")
+        if where != "manual":
+            self.__reset_steps.append(("return", where))
+        if self.__reset_cfg("rotate", "enabled"):
+            self.__reset_steps.append(("rotate", None))
+        self.__reset_step_running = None
+        self.__reset_next_step()
+
+    def __cancel_reset_sequence(self, why):
+        if getattr(self, '_MainWindow__reset_steps', None) or \
+                getattr(self, '_MainWindow__reset_step_running', None):
+            self.__log_event("reset_sequence", f"cancelled: {why}")
+            self.__session_log("reset_sequence", f"cancelled: {why}")
+        self.__reset_steps = []
+        self.__reset_step_running = None
+
+    def __reset_next_step(self):
+        """Start the next reset step; called again when the running one ends."""
+        self.__reset_step_running = None
+        while self.__reset_steps:
+            kind, arg = self.__reset_steps.pop(0)
+            started = (self.__apply_reset_return(arg) if kind == "return"
+                       else self.__apply_reset_rotation())
+            if started:
+                self.__reset_step_running = kind
+                return
+
+    def __reset_step_ended(self, kind):
+        """GUI thread: go_home/enabled or rotate/active went False."""
+        if getattr(self, '_MainWindow__reset_step_running', None) == kind:
+            self.__reset_next_step()
+
+    def __return_target(self, where):
+        """(x, y) normalised floor point for return_to, or None for centre."""
+        import random
+        if where == "custom":
+            x, y = self.__reset_cfg("custom_xy")
+            return float(x), float(y)
+        if where == "random":
+            lo, hi = protocol_mod.RANDOM_RETURN_MARGIN, 1.0 - protocol_mod.RANDOM_RETURN_MARGIN
+            return random.uniform(lo, hi), random.uniform(lo, hi)
+        return None
+
+    def __apply_reset_return(self, where):
+        """center: Go Home. custom / random: Go To that floor point (go_home
+        clamps it to the allowed area). True if a routine started."""
+        target = self.__return_target(where)
+        try:
+            if self.__motor_set_speed is not None:
+                self.__motor_set_speed(1.0)
+            if target is None:
+                if self.__go_home_enable is None:
+                    self.logwarn("Reset return: go_home not available")
+                    return False
+                self.__go_home_enable(True)
+                text = "center via Go Home"
+            else:
+                if self.__go_to is None:
+                    self.logwarn("Reset return: go_to not available")
+                    return False
+                resp = self.__go_to(target[0], target[1], "")
+                if not resp.success:
+                    self.logwarn(f"Reset return refused: {resp.message}")
+                    return False
+                text = f"{where} ({resp.x:.3f}, {resp.y:.3f}) via Go To"
+        except Exception as e:
+            self.logwarn(f"Failed return-to-{where}: {e}")
+            return False
+        self.__log_event("reset_return", text)
+        self.__session_log("reset_return", text)
+        return True
+
+    def __apply_reset_rotation(self):
+        """Closed-loop quarter turns (rotate/quarter_turns) per protocol
+        reset.rotate. GUI convention: negative quarter turns = CW. True if
+        the turn was accepted."""
+        import random
+        rot = self.__reset_cfg("rotate")
+        if self.__rotate_quarter_turns is None:
+            self.logwarn("Reset rotation: rotate service not available")
+            return False
+        n = rot["num_rotations"]
+        if n == "random":
+            n = random.randint(1, 4)
+        direction = rot["direction"]
+        if direction == "random":
+            direction = random.choice(("cw", "ccw"))
+        quarters = n * (4 if rot["steps"] == "full" else 1)
+        signed = -quarters if direction == "cw" else quarters
+        try:
+            if self.__motor_set_speed is not None:
+                self.__motor_set_speed(1.0)
+            resp = self.__rotate_quarter_turns(float(signed))
+            if resp is not None and not resp.result:
+                self.logwarn("Reset rotation refused (see rotate/result)")
+                return False
+        except Exception as e:
+            self.logwarn(f"Reset rotation failed: {e}")
+            return False
+        text = f"{direction} {n}x{rot['steps']} ({quarters * 90} deg)"
+        self.__log_event("reset_rotation", text)
+        self.__session_log("reset_rotation", text)
+        return True
 
     def __spawn_sidebyside_batch(self):
         """Spawn one detached batch worker at GUI close that builds side-by-side
