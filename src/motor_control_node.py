@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 
-from pickletools import dis
+from etc.MotorControl import *
+from gpiozero import BadPinFactory
 import rospy
 from sensor_msgs.msg import LaserScan
 from std_msgs.msg import Float32, Header
 from geometry_msgs.msg import Twist, TwistStamped, Vector3
 from abstract_node import AbstractNode
-from etc.MotorControl import *
-from gpiozero import BadPinFactory
 import numpy as np
 from std_srvs.srv import SetBool, SetBoolRequest, SetBoolResponse
 from foma.srv import Float, FloatRequest, FloatResponse, String

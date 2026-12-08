@@ -1,4 +1,3 @@
-from time import sleep
 from serial import Serial
 from etc.PololuQik import *
 from etc.ResetPin import *
