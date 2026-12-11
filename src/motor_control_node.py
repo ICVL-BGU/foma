@@ -136,6 +136,24 @@ class MotorControlNode(AbstractNode):
         self.__lane_deadband = float(lh('deadband_m', 0.010))
         self.__lane_jump = float(lh('jump_m', 0.25))       # bigger = an obstacle, re-anchor
         self.__lane_dir_tol = float(lh('dir_tol_deg', 5.0))  # command turn that starts a new line
+        # Hysteresis: start at deadband_m, keep correcting down to stop_m.
+        self.__lane_stop = float(lh('stop_m', 0.003))
+        self.__lane_active = False
+        # A correction on wheels the drive leaves idle is pulsed (on_s, then
+        # off_s), never a steady push on a wheel that may not turn.
+        self.__lane_on_s = float(lh('pulse_on_s', 0.15))
+        self.__lane_off_s = float(lh('pulse_off_s', 0.15))
+        self.__lane_pulse_t = None
+        # Stall guard on the encoders: powered for stall_s of on-time with
+        # under stall_steps of motion -> no correction for cooldown_s.
+        self.__lane_stall_s = float(lh('stall_s', 0.3))
+        self.__lane_stall_steps = int(lh('stall_steps', 5))
+        self.__lane_cooldown_s = float(lh('stall_cooldown_s', 1.0))
+        self.__lane_on_acc = 0.0        # powered time without motion
+        self.__lane_enc0 = None         # encoder reading where it started
+        self.__lane_last_t = None
+        self.__lane_blocked_until = 0.0
+        self.__lane_stalls = 0
         self.__lane_dir = None
         self.__lane_ref = None
         # Joystick: within this many degrees of an axis counts as on it.
@@ -330,6 +348,7 @@ class MotorControlNode(AbstractNode):
         if not (self.__lane_enabled and self.__hold_enabled and not self.__hold.tripped
                 and self.__scans is not None and dmag > 1e-6 and math.hypot(h, v) > 0.05):
             self.__lane_ref = self.__lane_dir = None
+            self.__lane_active = False
             return h, v
 
         pos = self.__lane_position()
@@ -342,6 +361,7 @@ class MotorControlNode(AbstractNode):
                    > self.__lane_dir_tol)
         if new_dir or self.__lane_ref is None:
             self.__lane_ref, self.__lane_dir = pos, (uh, uv)
+            self.__lane_active = False
             return h, v
 
         # Signed drift across the line (normal = direction turned to the right).
@@ -350,12 +370,79 @@ class MotorControlNode(AbstractNode):
         if abs(e) > self.__lane_jump:          # an obstacle, not drift: new line
             self.__lane_ref = pos
             return h, v
-        c = 0.0
+        # Hysteresis: on at deadband_m, off below stop_m (back on the line).
         if abs(e) >= self.__lane_deadband:
+            self.__lane_active = True
+        elif abs(e) < self.__lane_stop:
+            self.__lane_active = False
+        c = 0.0
+        if self.__lane_active:
             c = math.copysign(min(max(self.__lane_kp * abs(e), self.__lane_min),
                                   self.__lane_max), e)
+        c = self.__lane_guard(c, nh, nv, h, v)
         self.__lane_pub.publish(Vector3(e, c, 0.0))
         return h - c * nh, v - c * nv
+
+    def __lane_axis_steps(self, axis):
+        '''Encoder steps of the wheel pair that drives one axis (h: left and
+        right, v: top and bottom), or None without encoders.'''
+        mc = getattr(self, '_MotorControlNode__motor_control', None)
+        if not mc:
+            return None
+        if axis == 'h':
+            return abs(mc.encoderLeft.steps) + abs(mc.encoderRight.steps)
+        return abs(mc.encoderTop.steps) + abs(mc.encoderBottom.steps)
+
+    def __lane_guard(self, c, nh, nv, h, v):
+        '''Pulse a correction that lands on idle wheels and cut it if those
+        wheels do not turn. A correction on wheels already driving is only
+        a modulation of a running motor, so it passes unchanged.'''
+        now = rospy.get_time()
+        dt = 0.0 if self.__lane_last_t is None else min(now - self.__lane_last_t, 0.1)
+        self.__lane_last_t = now
+        if c == 0.0:
+            self.__lane_pulse_t = None
+            self.__lane_on_acc = 0.0
+            self.__lane_enc0 = None
+            return 0.0
+        # Idle axis: the drive does not use it, the correction alone would.
+        idle = [ax for ax, base, n in (('h', h, nh), ('v', v, nv))
+                if abs(base) < 0.05 and abs(n) > 0.3]
+        if not idle:
+            return c
+        if now < self.__lane_blocked_until:
+            return 0.0
+        if self.__lane_pulse_t is None:
+            self.__lane_pulse_t = now
+        phase = (now - self.__lane_pulse_t) % (self.__lane_on_s + self.__lane_off_s)
+        if phase >= self.__lane_on_s:
+            return 0.0                          # rest between pulses
+
+        # Powered now: did the idle wheels move since the guard started?
+        steps = [self.__lane_axis_steps(ax) for ax in idle]
+        if None in steps:
+            return c                            # no encoders: pulses only
+        total = sum(steps)
+        # reset_encoders() (a change of movement) can make the count drop.
+        if self.__lane_enc0 is None or total < self.__lane_enc0:
+            self.__lane_enc0 = total
+            self.__lane_on_acc = 0.0
+        if total - self.__lane_enc0 >= self.__lane_stall_steps:
+            self.__lane_enc0 = total            # turning: start over
+            self.__lane_on_acc = 0.0
+            return c
+        self.__lane_on_acc += dt
+        if self.__lane_on_acc >= self.__lane_stall_s:
+            self.__lane_stalls += 1
+            self.__lane_blocked_until = now + self.__lane_cooldown_s
+            self.__lane_on_acc = 0.0
+            self.__lane_enc0 = None
+            rospy.logwarn_throttle(10.0, f"Motor control: lane hold - wheels "
+                                   f"did not turn under the correction, paused "
+                                   f"{self.__lane_cooldown_s:.1f} s "
+                                   f"({self.__lane_stalls} since start).")
+            return 0.0
+        return c
 
     def __heading_correction(self, h_component, v_component):
         '''

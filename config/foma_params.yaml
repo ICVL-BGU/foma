@@ -88,7 +88,15 @@ motor_control_node:
     # The correction drives the wheels the straight drive leaves idle; they
     # stand still, so below static friction (~0.2) they do not move at all.
     min_corr: 0.24          # 0.18 only stopped the drift (held at 2.5 cm); raise if it still builds up, lower if it zig-zags
-    deadband_m: 0.010       # drift smaller than this is left alone
+    deadband_m: 0.010       # correction starts at this drift
+    stop_m: 0.003           # and goes on until the drift is under this
+    # Wheels the drive leaves idle get the correction in pulses, never a
+    # steady push, and the encoders cut it if they do not turn (stall).
+    pulse_on_s: 0.15        # lengthen if a pulse is too short to move the wheel
+    pulse_off_s: 0.15
+    stall_s: 0.3            # powered on-time without motion -> stall
+    stall_steps: 5          # encoder steps that count as motion
+    stall_cooldown_s: 1.0   # no correction for this long after a stall
     jump_m: 0.25            # sudden change bigger than this = obstacle, new line
     dir_tol_deg: 5.0        # command direction change that starts a new line
   # Room detection for auto_until_room: walls on all four sides, opposite
