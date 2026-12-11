@@ -897,7 +897,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(text, 5000)
             return
         hints = {
-            'probe_failed': "the room camera did not see the robot. Try again.",
+            'probe_failed': "the room camera did not see the robot (room lights on?). Try again.",
             'no_location': "the room camera lost the robot. Try again.",
             'no_scan': "no LIDAR scan.",
             'stuck': "the robot could not get closer (wall or obstacle).",

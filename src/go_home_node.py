@@ -164,6 +164,7 @@ class GoHomeNode(AbstractNode):
     LIDAR_HIST_S     = 1.0      # > camera lag
     LOC_STALE_S      = 0.5      # camera position unchanged this long = lost
     LOC_WAIT_S       = 3.0
+    CENTRE_CAMERA_WAIT_S = 5.0  # after the LIDAR-only centring, for a camera fix
     VERIFY_LOCS      = 5
     VERIFY_LOC_WINDOW_S = 2.0
     #  Probe: a short move along a body axis shows which room axis it is.
@@ -1699,6 +1700,7 @@ class GoHomeNode(AbstractNode):
                 rospy.logwarn("[GoHome] direct drive ended %s: squaring up "
                               "and trying again", result.status)
 
+            centred_for_camera = False      # the LIDAR-only centring, once
             for attempt in range(1, passes + 1):
                 if deadline - time.monotonic() <= 0:
                     return PhaseResult(Status.TIMEOUT, result.error, elapsed())
@@ -1710,6 +1712,23 @@ class GoHomeNode(AbstractNode):
                 # Once per run: a drift re-align returns to the same axis.
                 if self._axes is None:
                     result = self._acquire_axes(result)
+                    if (result.status == Status.PROBE and not centred_for_camera
+                            and self._fresh_loc(self.LOC_WAIT_S) is None):
+                        # The camera does not see the robot where it stands
+                        # (an edge of the image, shadow): centre on the LIDAR
+                        # alone, as Go Home does, and look again from there.
+                        centred_for_camera = True
+                        rospy.logwarn("[GoHome] go_to: no camera position - "
+                                      "centring on the LIDAR first")
+                        centred = self.drive_to_center(
+                            timeout=max(0.0, deadline - time.monotonic()))
+                        if centred.status in (Status.CANCELLED, Status.NO_SCAN):
+                            return centred
+                        if self._median_loc(3, self.CENTRE_CAMERA_WAIT_S) is None:
+                            rospy.logwarn("[GoHome] go_to: the camera does not "
+                                          "see the robot in the centre either "
+                                          "(room lights?)")
+                        continue                # escape, square up, axes again
                     if not result.ok:
                         return result
 
