@@ -62,12 +62,13 @@ GOTO_ROOM_BOUNDS_MM: [0, 5000, 0, 5000]   # walls, floor-map mm (x0, x1, y0, y1)
 GOTO_ROBOT_SIZE_M: 1.0      # target kept half of this
 GOTO_WALL_MARGIN_M: 0.2     # plus this from the walls
 GOTO_WORLD_DET: -1          # room frame handedness (measured 2026-11-22). 0 = unknown
-GOTO_ROOM_CENTER: []        # camera coords, from the log line "GOTO_ROOM_CENTER". Empty = learned on the first go_to
+GOTO_ROOM_CENTER: [0.5026, 0.5043]  # camera coords: median of the log lines "GOTO_ROOM_CENTER" (9.12.2026). Empty = learned on the first go_to
 
 # ---------- Motor control: heading hold while translating ----------
 motor_control_node:
   heading_hold:
-    enabled: true           # runtime: rosservice call /motor_control/heading_hold
+    enabled: true           # used only when auto_until_room is false. Runtime: rosservice call /motor_control/heading_hold
+    auto_until_room: true   # off at start-up, on once the room is first seen. A manual switch (GUI) wins from then on
     # Heading from a line fit per wall (~0.1 deg precise), so the hold can act
     # on tenths of a degree before they become a visible diagonal.
     kp: 0.060               # duty per degree
@@ -90,6 +91,12 @@ motor_control_node:
     deadband_m: 0.010       # drift smaller than this is left alone
     jump_m: 0.25            # sudden change bigger than this = obstacle, new line
     dir_tol_deg: 5.0        # command direction change that starts a new line
+  # Room detection for auto_until_room: walls on all four sides, opposite
+  # walls this far apart (either way round), for hold_s.
+  room_detect:
+    size_m: [5.0, 5.0]
+    tol_m: 0.3
+    hold_s: 1.0
   axis_snap_deg: 12.0       # joystick only: within this of an axis drives exactly along it
   # Precise in-place rotation (LIDAR scan matching), service rotate/quarter_turns
   rotate:

@@ -44,12 +44,17 @@ class JoystickNode(AbstractNode):
         #goHome toggle (optional)
         self.go_home_srv = rospy.ServiceProxy("go_home/enable", SetBool)
         rospy.Subscriber("go_home/enabled", Bool, self.on_go_home_state)
-        rospy.Subscriber("rotation/active", Bool, self.on_spin_state)
+        rospy.Subscriber("rotate/active", Bool, self.on_spin_state)
 
         self.go_home_active = False
         self.spin_active = False
         self.lidar_bypassed = False
         self.current_speed = 1.0
+
+        # The real bypass state: motor_control also turns it off by itself
+        # (trial start, Go To), so a local copy would drift.
+        rospy.Subscriber("motor_control/lidar_bypassed", Bool,
+                         lambda m: setattr(self, 'lidar_bypassed', bool(m.data)))
 
         # joystick subscriber
         rospy.Subscriber("/joy", Joy, self.on_joy, queue_size=1, tcp_nodelay=True)

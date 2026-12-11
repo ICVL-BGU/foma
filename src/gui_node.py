@@ -66,6 +66,8 @@ class MainWindow(QMainWindow):
     heading_hold_signal = pyqtSignal(bool)
     rotate_state_signal = pyqtSignal(bool)
     rotate_result_signal = pyqtSignal(str)
+    heading_hold_auto_signal = pyqtSignal(bool)
+    go_home_result_signal = pyqtSignal(str)
 
     # Dead-man: an un-refreshed jog intent expires after this.
     JOG_HOLD_S = 0.5
@@ -95,6 +97,16 @@ class MainWindow(QMainWindow):
         self.heading_hold_signal.connect(self.__update_heading_hold)
         self.rotate_state_signal.connect(self.__update_rotate_state)
         self.rotate_result_signal.connect(self.__update_rotate_result)
+        self.heading_hold_auto_signal.connect(self.__update_heading_hold_auto)
+        self.go_home_result_signal.connect(self.__update_go_home_result)
+        # Latched state topics are subscribed only now: a latched message
+        # that arrives before its signal is connected would be lost.
+        rospy.Subscriber('motor_control/heading_hold_enabled', Bool,
+                         lambda m: self.heading_hold_signal.emit(m.data), queue_size=1)
+        rospy.Subscriber('motor_control/heading_hold_auto', Bool,
+                         lambda m: self.heading_hold_auto_signal.emit(m.data), queue_size=1)
+        rospy.Subscriber('go_home/result', StringMsg,
+                         lambda m: self.go_home_result_signal.emit(str(m.data)), queue_size=5)
 
         # Latest-frame refs; written by ROS subscriber threads, read by the
         # display timer on the GUI thread. ndarray ref assignment is atomic
@@ -176,8 +188,12 @@ class MainWindow(QMainWindow):
         self.__goto_in_trial = False
         self.__control_mode = None
         self.__heading_hold = None
-        self.__heading_hold_on = bool(rospy.get_param(
-            '/motor_control_node/heading_hold/enabled', True))
+        # Until motor_control reports: off and waiting for the room.
+        self.__heading_hold_auto = bool(rospy.get_param(
+            '/motor_control_node/heading_hold/auto_until_room', True))
+        self.__heading_hold_on = False if self.__heading_hold_auto else bool(
+            rospy.get_param('/motor_control_node/heading_hold/enabled', True))
+
         self.__rotate_quarter_turns = None
         self.__rotate_active = False
         self.__motor_set_speed = None
@@ -536,8 +552,6 @@ class MainWindow(QMainWindow):
         rospy.Subscriber('lidar/blocked', Int16MultiArray, self.__update_blocked_directions, queue_size=1, tcp_nodelay=True)
         rospy.Subscriber('motor_control/speed', TwistStamped, self.__update_foma_speed, queue_size=1, tcp_nodelay=True)
         rospy.Subscriber('go_home/enabled', Bool, self.__on_go_home_state, queue_size=1, tcp_nodelay=True)
-        rospy.Subscriber('motor_control/heading_hold_enabled', Bool,
-                         lambda m: self.heading_hold_signal.emit(m.data), queue_size=1)
         rospy.Subscriber('rotate/active', Bool, self.__on_rotate_state, queue_size=1, tcp_nodelay=True)
         rospy.Subscriber('rotate/result', StringMsg, self.__on_rotate_result, queue_size=1, tcp_nodelay=True)
         rospy.Subscriber('fish_feeder/feed_inc', TriggerResponse, self.__update_feeder_status, queue_size=1, tcp_nodelay=True)
@@ -864,9 +878,35 @@ class MainWindow(QMainWindow):
         self.__heading_hold_on = on
         self.__show_heading_hold()
 
+    def __update_heading_hold_auto(self, waiting: bool):
+        self.__heading_hold_auto = waiting
+        self.__show_heading_hold()
+
     def __show_heading_hold(self):
-        self.__heading_hold_button.setText(
-            "Straighten: ON" if self.__heading_hold_on else "Straighten: OFF")
+        if self.__heading_hold_auto and not self.__heading_hold_on:
+            text = "Straighten: AUTO (waiting for room)"
+        else:
+            text = "Straighten: ON" if self.__heading_hold_on else "Straighten: OFF"
+        self.__heading_hold_button.setText(text)
+
+    def __update_go_home_result(self, text: str):
+        """How a Go To / Go Home ended. A failure is shown, not only logged."""
+        parts = text.split(' ', 2)
+        status = parts[1] if len(parts) > 1 else ''
+        if status in ('success', 'cancelled'):
+            self.statusBar().showMessage(text, 5000)
+            return
+        hints = {
+            'probe_failed': "the room camera did not see the robot. Try again.",
+            'no_location': "the room camera lost the robot. Try again.",
+            'no_scan': "no LIDAR scan.",
+            'stuck': "the robot could not get closer (wall or obstacle).",
+            'timeout': "took too long.",
+        }
+        msg = f"{text}: {hints.get(status, 'did not finish.')}"
+        self.logwarn(msg)
+        self.statusBar().showMessage("Go To / Go Home failed - " + msg, 15000)
+        self.__log_event("go_home_result", text)
 
     def __on_heading_hold_click(self):
         if self.__heading_hold is None:
@@ -1089,15 +1129,21 @@ class MainWindow(QMainWindow):
                 ('__heading_hold', 'motor_control/heading_hold', SetBool),
                 ('__rotate_quarter_turns', 'rotate/quarter_turns', Float),
             ]
+            misses, last = {}, {}
             while not rospy.is_shutdown():
                 status = {}
                 for attr, name, srv_type in services:
                     try:
-                        # quick timeout so we don’t block for a full second
-                        rospy.wait_for_service(name, timeout=0.2)
+                        rospy.wait_for_service(name, timeout=0.5)
                         status[attr] = rospy.ServiceProxy(name, srv_type)
+                        misses[attr] = 0
                     except Exception:
-                        status[attr] = None
+                        # A short network delay is not a dead node: report
+                        # it gone only after 3 misses in a row.
+                        misses[attr] = misses.get(attr, 0) + 1
+                        status[attr] = (last.get(attr)
+                                        if misses[attr] < 3 else None)
+                last = status
                 # emit back to the GUI
                 self.services_updated.emit(status)
                 time.sleep(1)
@@ -1798,6 +1844,9 @@ class MainWindow(QMainWindow):
         self.__ongoing_trial = True
         self.__control_mode_pub.publish(StringMsg("trial"))
         self.__motor_set_mode("trial")
+        # Pause set the speed to 0: without this the fish cannot drive.
+        if self.__motor_set_speed is not None:
+            self.__motor_set_speed(1.0)
         
         # Log continue event
         self.__log_event("trial_continue", "Trial resumed by user")

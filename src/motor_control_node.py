@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 
-from pickletools import dis
 import rospy
 from sensor_msgs.msg import LaserScan
 from std_msgs.msg import Bool, Float32, Header
@@ -40,6 +39,12 @@ class MotorControlNode(AbstractNode):
         rospy.Service('motor_control/set_speed', Float, self.__set_speed)
         rospy.Service('motor_control/heading_hold', SetBool, self.__set_heading_hold)
         self.__heading_pub = rospy.Publisher('motor_control/heading', Vector3, queue_size=1)
+        # Latched: joystick and GUI show the real bypass state, not a copy.
+        self.__bypass_pub = rospy.Publisher('motor_control/lidar_bypassed', Bool,
+                                            queue_size=1, latch=True)
+        # Latched: True while the heading hold waits for the first room.
+        self.__hold_auto_pub = rospy.Publisher('motor_control/heading_hold_auto', Bool,
+                                               queue_size=1, latch=True)
         # Latched: the GUI's toggle shows the real state, also after a restart.
         self.__hold_state_pub = rospy.Publisher('motor_control/heading_hold_enabled', Bool,
                                                 queue_size=1, latch=True)
@@ -90,7 +95,16 @@ class MotorControlNode(AbstractNode):
 
         # Heading hold: keep square to the room while translating.
         hh = lambda k, d: g('~heading_hold/' + k, d)
-        self.__hold_enabled = bool(hh('enabled', True))
+        # auto_until_room: off from start-up until the LIDAR first sees the
+        # room, then on. Any manual switch ends the automatic behaviour.
+        self.__hold_auto = bool(hh('auto_until_room', True))
+        self.__hold_enabled = False if self.__hold_auto else bool(hh('enabled', True))
+        room = g('~room_detect/size_m', [5.0, 5.0])
+        self.__room_size = (float(room[0]), float(room[1]))
+        self.__room_tol = float(g('~room_detect/tol_m', 0.3))
+        self.__room_hold_s = float(g('~room_detect/hold_s', 1.0))
+        self.__room_since = None
+        self.__room_tick = 0
         self.__hold_min_conf = float(hh('min_conf', 0.5))
         self.__hold_offset = float(g('/HEADING_OFFSET_DEG', 0.0))   # shared with go_home and rotate
         self.__hold = HeadingHold(HeadingHoldParams(
@@ -125,6 +139,11 @@ class MotorControlNode(AbstractNode):
         self.__axis_snap_deg = float(g('~axis_snap_deg', 12.0))
 
         self.__hold_state_pub.publish(Bool(self.__hold_enabled))
+        self.__hold_auto_pub.publish(Bool(self.__hold_auto))
+        self.__bypass_pub.publish(Bool(self.__lidar_bypassed))
+        if self.__hold_auto:
+            self.loginfo("Heading hold off until the room is seen "
+                         f"({self.__room_size[0]:.1f} x {self.__room_size[1]:.1f} m).")
         rospy.on_shutdown(self.__on_shutdown)
 
     def run(self):
@@ -155,6 +174,9 @@ class MotorControlNode(AbstractNode):
         self.__current_h      = self.__ramp(self.__current_h,      self.__desired_h)
         self.__current_v      = self.__ramp(self.__current_v,      self.__desired_v)
         self.__current_rotate = self.__ramp(self.__current_rotate, self.__desired_rotate)
+
+        if self.__hold_auto:
+            self.__detect_room()
 
         if abs(self.__current_rotate) > 1e-6:
             self.__release_hold()       # an explicit turn always wins
@@ -187,8 +209,51 @@ class MotorControlNode(AbstractNode):
             return target
         return current + self.__accel_step * np.sign(delta)
     
+    def __detect_room(self):
+        '''Heading hold on, once, after the room is seen: walls on all four
+        sides and opposite walls about room size apart, for hold_s.'''
+        self.__room_tick += 1
+        if self.__room_tick % 5 or self.__scans is None:     # 10 Hz is plenty
+            return
+        _, conf, d = self.__wall_fit()
+        now = rospy.get_time()
+        seen = False
+        if None not in d and conf >= self.__hold_min_conf:
+            # Either way round: the robot may face any wall.
+            spans = sorted((d[0] + d[2], d[1] + d[3]))
+            seen = all(abs(a - b) <= self.__room_tol
+                       for a, b in zip(spans, sorted(self.__room_size)))
+        if not seen:
+            self.__room_since = None
+            return
+        if self.__room_since is None:
+            self.__room_since = now
+            return
+        if now - self.__room_since < self.__room_hold_s:
+            return
+        self.__hold_auto = False
+        self.__hold_enabled = True
+        self.__release_hold()
+        self.__hold_state_pub.publish(Bool(True))
+        self.__hold_auto_pub.publish(Bool(False))
+        self.loginfo(f"Room seen ({d[0] + d[2]:.2f} x {d[1] + d[3]:.2f} m): heading hold on.")
+
+    def set_mode(self, msg):
+        '''A trial or a Go To always starts with the LIDAR protection on.'''
+        resp = super().set_mode(msg)
+        # The service exists before __init__ ends: nothing to reset yet then.
+        if self._mode in ('trial', 'go_to') and getattr(
+                self, '_MotorControlNode__lidar_bypassed', False):
+            self.__set_bypass(False)
+            self.logwarn(f"LIDAR bypass turned off: mode {self._mode}.")
+        return resp
+
+    def __set_bypass(self, on):
+        self.__lidar_bypassed = bool(on)
+        self.__bypass_pub.publish(Bool(self.__lidar_bypassed))
+
     def __bypass_lidar(self, request:SetBoolRequest):
-        self.__lidar_bypassed = request.data
+        self.__set_bypass(request.data)
         return SetBoolResponse(success = True, message = f"LIDAR {'' if self.__lidar_bypassed else 'not'} bypassed.")
 
     def __set_speed(self, request:FloatRequest):
@@ -196,6 +261,9 @@ class MotorControlNode(AbstractNode):
         return FloatResponse(result = True)
 
     def __set_heading_hold(self, request:SetBoolRequest):
+        if self.__hold_auto:
+            self.__hold_auto = False        # a manual choice wins from now on
+            self.__hold_auto_pub.publish(Bool(False))
         self.__hold_enabled = bool(request.data)
         self.__hold.tripped = False
         self.__hold_trips = 0

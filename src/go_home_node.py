@@ -18,7 +18,7 @@ from foma.msg import FomaLocation
 from foma.srv import Float, GoTo, GoToResponse
 from geometry_msgs.msg import Twist, TwistStamped
 from sensor_msgs.msg import LaserScan
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, String as StringMsg
 from std_srvs.srv import SetBool, SetBoolResponse
 
 #  derived once per scan.  `fresh_t` = when the scan contents last changed
@@ -380,6 +380,10 @@ class GoHomeNode(AbstractNode):
         self._set_speed = rospy.ServiceProxy('motor_control/set_speed', Float)
         # Go Home outranks a quarter turn: 0 quarter turns cancels one.
         self._rotate_srv = rospy.ServiceProxy('rotate/quarter_turns', Float)
+        # Every routine drives with the LIDAR protection on.
+        self._bypass_srv = rospy.ServiceProxy('motor_control/bypass_lidar', SetBool)
+        # How each routine ended, for the GUI (the service returns at start).
+        self.pub_result = rospy.Publisher('go_home/result', StringMsg, queue_size=5)
 
         rospy.on_shutdown(self.cancel)
 
@@ -479,12 +483,19 @@ class GoHomeNode(AbstractNode):
         self._hard_stop()
 
     def _routine(self, target):
+        try:
+            self._bypass_srv.wait_for_service(timeout=0.5)
+            self._bypass_srv(False)
+        except (rospy.ROSException, rospy.ServiceException) as e:
+            rospy.logwarn("[GoHome] could not turn the LIDAR bypass off: %s", e)
         if target is None:
             result = self.go_home()
         else:
             result = self.go_to(*target)
         level = rospy.loginfo if result.ok else rospy.logwarn
         level("[GoHome] routine finished: %s", result)
+        kind = 'go_home' if target is None else 'go_to'
+        self.pub_result.publish(StringMsg(data="%s %s" % (kind, result)))
 
     #  Measurement
 
