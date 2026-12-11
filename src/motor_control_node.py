@@ -105,6 +105,9 @@ class MotorControlNode(AbstractNode):
         self.__room_hold_s = float(g('~room_detect/hold_s', 1.0))
         self.__room_since = None
         self.__room_tick = 0
+        self.__fit = None
+        self.__fit_t = 0.0
+        self.__fit_period = float(g('~fit_period_s', 0.1))
         self.__hold_min_conf = float(hh('min_conf', 0.5))
         self.__hold_offset = float(g('/HEADING_OFFSET_DEG', 0.0))   # shared with go_home and rotate
         self.__hold = HeadingHold(HeadingHoldParams(
@@ -293,10 +296,14 @@ class MotorControlNode(AbstractNode):
     def __wall_fit(self):
         '''One wall-line fit per scan, shared by the heading and lane holds.
         Read once into a local: the scan thread may clear it meanwhile.'''
+        # At most every fit_period_s: the LIDAR turns once in ~0.18 s, so a
+        # fit per tick (50 Hz) mostly repeats itself and loads the Pi's CPU.
         fit = getattr(self, '_MotorControlNode__fit', None)
-        if fit is None:
+        now = rospy.get_time()
+        if fit is None or now - self.__fit_t >= self.__fit_period:
             fit = geom.wall_fit(self.__scans / 1000.0)
             self.__fit = fit
+            self.__fit_t = now
         return fit
 
     def __lane_position(self):
@@ -521,7 +528,6 @@ class MotorControlNode(AbstractNode):
 
     def __update_lidar(self, scans: LaserScan):
         self.__scans = np.array(scans.ranges)
-        self.__fit = None                   # recomputed on demand, once per scan
         self.__rotator.on_scan(scans.ranges)
 
     def __is_sector_blocked(self, sector):

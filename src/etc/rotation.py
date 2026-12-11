@@ -512,7 +512,7 @@ class Rotator:
             return TurnResult(Status.NO_SCAN, target_deg, 0.0, 0,
                               "lidar buffer never refreshed (sensor hung?)")
         lag_s = 0.5 * rev_s + 0.03
-        rospy.loginfo("[Rotate] T_rev=%.3f s -> lag %.3f s", rev_s, lag_s)
+        rospy.logdebug("[Rotate] T_rev=%.3f s -> lag %.3f s", rev_s, lag_s)
 
         if self.sign_autodetect and not self._sign_checked:
             st, why = self._probe_sign(math.copysign(1.0, target_deg), deadline)
@@ -523,7 +523,7 @@ class Rotator:
         st, theta, why = self._sweep(target_deg, deadline, lag_s)
         if st is not None:
             return TurnResult(st, target_deg, theta, 0, why)
-        rospy.loginfo("[Rotate] sweep %.1f s, at %+.1f deg", time.monotonic() - t0, theta)
+        rospy.logdebug("[Rotate] sweep %.1f s, at %+.1f deg", time.monotonic() - t0, theta)
 
         # Judge the result stationary-against-stationary: no shear either side.
         trims = 0
@@ -553,7 +553,7 @@ class Rotator:
                                       goal - target_deg)
 
             residual = goal - theta
-            rospy.loginfo("[Rotate] settle %.1f s, walls %.1f s, residual %+.1f deg",
+            rospy.logdebug("[Rotate] settle %.1f s, walls %.1f s, residual %+.1f deg",
                           t_walls - t_settle, time.monotonic() - t_walls, residual)
             if abs(residual) <= tol:
                 return TurnResult(Status.SUCCESS, target_deg, theta, trims, "")
@@ -567,13 +567,13 @@ class Rotator:
                                   "residual %+.1f deg" % residual)
 
             trims += 1
-            rospy.loginfo("[Rotate] trim %d/%d for %+.1f deg", trims,
+            rospy.logdebug("[Rotate] trim %d/%d for %+.1f deg", trims,
                           limit, residual)
             trim_deadline = min(deadline, time.monotonic() + self.trim_timeout_s)
             t_trim = time.monotonic()
             st, theta, why = self._sweep(goal, trim_deadline, lag_s,
                                          start_theta=theta)
-            rospy.loginfo("[Rotate] trim sweep %.1f s, at %+.1f deg",
+            rospy.logdebug("[Rotate] trim sweep %.1f s, at %+.1f deg",
                           time.monotonic() - t_trim, theta)
             if st is not None and st != Status.TIMEOUT:
                 return TurnResult(st, target_deg, theta, trims, why)

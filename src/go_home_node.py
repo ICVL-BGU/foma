@@ -881,7 +881,7 @@ class GoHomeNode(AbstractNode):
                 else:
                     inside_since = None
                     self._publish(drive(m))
-                    rospy.loginfo_throttle(
+                    rospy.logdebug_throttle(   # progress: not on screen
                         2.0, "[GoHome] %s residual=%.4f (tol %.4f) %.0fs",
                         label, residual, tol, now - started)
 

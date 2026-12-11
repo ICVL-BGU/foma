@@ -69,7 +69,7 @@ class JoystickNode(AbstractNode):
             # Someone else (GUI manual window, trial start) took control:
             # never leave our last stick command running.
             self.stop_motion()
-        rospy.loginfo(f"[joystick_node] Control mode set to: {self.mode}")
+        rospy.logdebug(f"[joystick_node] Control mode set to: {self.mode}")
 
     def set_motor_mode(self, mode):
         try:
@@ -97,7 +97,7 @@ class JoystickNode(AbstractNode):
 
     def on_go_home_state(self, msg: Bool):
         self.go_home_active = msg.data
-        rospy.loginfo(f"[joystick_node] Go Home active: {self.go_home_active}")
+        rospy.logdebug(f"[joystick_node] Go Home active: {self.go_home_active}")
 
     def on_spin_state(self, msg: Bool):
         self.spin_active = msg.data

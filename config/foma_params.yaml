@@ -97,6 +97,7 @@ motor_control_node:
     size_m: [5.0, 5.0]
     tol_m: 0.3
     hold_s: 1.0
+  fit_period_s: 0.1         # wall fit for heading/lane hold at most this often (CPU on the Pi)
   axis_snap_deg: 12.0       # joystick only: within this of an axis drives exactly along it
   # Precise in-place rotation (LIDAR scan matching), service rotate/quarter_turns
   rotate:
