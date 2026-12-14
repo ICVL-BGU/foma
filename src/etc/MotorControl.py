@@ -1,3 +1,4 @@
+from time import sleep
 from serial import Serial
 from etc.PololuQik import *
 from etc.ResetPin import *
@@ -7,6 +8,10 @@ from gpiozero import RotaryEncoder
 
 DEFAULT_UART_PORT = "/dev/ttyS0"
 DEFAULT_MOTOR_SPEED = 127
+# Hardware watchdog: each qik stops its motors by itself if no serial command
+# arrives for this long (motor_control_node sends one every 20 ms). Covers a
+# killed/crashed node, a frozen Pi or a cut serial line - not just a clean exit.
+DEFAULT_SERIAL_TIMEOUT_S = 0.5
 
 """
 TopMotor - M0 on motorTopBottom
@@ -18,7 +23,7 @@ We'll set the default driving directin to top left
 """
 
 class MotorControl(Serial):
-    def __init__(self, resetPins: tuple, encoderChannels:tuple, port = DEFAULT_UART_PORT, speed = DEFAULT_MOTOR_SPEED, accl = 0, brake = 0, baudrate = 115200, timeout = 0.020):
+    def __init__(self, resetPins: tuple, encoderChannels:tuple, port = DEFAULT_UART_PORT, speed = DEFAULT_MOTOR_SPEED, accl = 0, brake = 0, baudrate = 115200, timeout = 0.020, serial_timeout = DEFAULT_SERIAL_TIMEOUT_S):
         super().__init__(port = port, baudrate = baudrate, timeout = timeout)
         if not self.is_open:
             self.open()
@@ -37,16 +42,53 @@ class MotorControl(Serial):
         #set controllers to different IDs to avoid collision due to daisy-chain connection
         self.motorTopBottom.turnOn()
         self.motorRightLeft.turnOn()
+        sleep(0.01)
+
+        self.__ensure_watchdog(serial_timeout)
 
         self.motorTopBottom.setAccelerations(accl, accl)
         self.motorRightLeft.setAccelerations(accl, accl)
         self.motorTopBottom.setBrakes(brake, brake)
         self.motorRightLeft.setBrakes(brake, brake)
 
+    def __ensure_watchdog(self, seconds):
+        changed = False
+        for qik in (self.motorTopBottom, self.motorRightLeft):
+            try:
+                changed = qik.ensureSerialTimeout(seconds) or changed
+            except Exception as e:
+                print(f"MotorControl: WARNING, motor watchdog not set: {e}")
+        if changed:
+            # The guide doesn't say whether new values apply before a reset, so
+            # reset to be sure; a reset also leaves the motors stopped.
+            print(f"MotorControl: motor watchdog set to ~{seconds:.2f}s, resetting controllers")
+            for qik in (self.motorTopBottom, self.motorRightLeft):
+                qik.turnOff()
+            sleep(0.01)
+            for qik in (self.motorTopBottom, self.motorRightLeft):
+                qik.turnOn()
+            sleep(0.01)
+
+    def stop(self):
+        self.motorTopBottom.stop()
+        self.motorRightLeft.stop()
+
     def shutdown(self):
-        self.motorTopBottom.turnOff()
-        self.motorRightLeft.turnOff()
-        self.close()
+        # Every step runs even if an earlier one fails: zero the motors over
+        # serial, then hold both controllers in reset (motors off) - a reset
+        # qik also comes back up stopped once the GPIO is released.
+        for step in (self.stop,
+                     self.motorTopBottom.turnOff,
+                     self.motorRightLeft.turnOff):
+            try:
+                step()
+            except Exception as e:
+                print(f"MotorControl: shutdown step failed: {e}")
+        sleep(0.05)
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def move_by_angle(self, angle: int, speed = None):
         if not speed:
