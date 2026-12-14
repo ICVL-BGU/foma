@@ -181,3 +181,74 @@ class PololuQik:
                            (shutdown[0] if shutdown else 0) | 0x01)
             changed = True
         return changed
+
+
+class PololuQik2s9v1(PololuQik):
+    def __init__(self, serial, resetPin, addr = 0x0A, multi_device = False):
+        super().__init__(serial = serial, resetPin = resetPin, addr = addr, multi_device = multi_device)
+
+    def setM0Coast(self):
+        self.write(QIK_2S9V1_MOTOR_M0_COAST)
+
+    def setM1Coast(self):
+        self.write(QIK_2S9V1_MOTOR_M1_COAST)
+
+    def setCoasts(self):
+        self.setM0Coast()
+        self.setM1Coast()
+
+class PololuQik2s15v9(PololuQik):
+    def __init__(self, serial, resetPin, addr = 0x0A, multi_device = False):
+        super().__init__(serial = serial, resetPin = resetPin, addr = addr, multi_device = multi_device)
+
+    def setM0Brake(self, brake):
+        if (brake > 127):
+            brake = 127
+        self.setConfigurationParameter(QIK_2S12V10_MOTOR_M0_BRAKE, brake)
+
+    def setM1Brake(self, brake):
+        if (brake > 127):
+            brake = 127
+        self.setConfigurationParameter(QIK_2S12V10_MOTOR_M1_BRAKE, brake)
+    
+    def setBrakes(self, m0Brake, m1Brake):
+        self.setM0Brake(m0Brake)
+        self.setM1Brake(m1Brake)
+
+    def setM0Acceleration(self, acceleration):
+        if (acceleration > 127):
+            acceleration = 127
+        self.setConfigurationParameter(QIK_CONFIG_MOTOR_M0_ACCELERATION, acceleration)
+
+    def setM1Acceleration(self, acceleration):
+        if (acceleration > 127):
+            acceleration = 127
+        self.setConfigurationParameter(QIK_CONFIG_MOTOR_M1_ACCELERATION, acceleration)
+
+    def setAccelerations(self, m0Acceleration, m1Acceleration):
+        self.setM0Acceleration(m0Acceleration)
+        self.setM1Acceleration(m1Acceleration)
+
+    def getM0Current(self):
+        self.write(QIK_2S12V10_GET_MOTOR_M0_CURRENT)
+        return self.read()
+
+    def getM1Current(self):
+        self.write(QIK_2S12V10_GET_MOTOR_M1_CURRENT)
+        return self.read()
+
+    def getM0CurrentMilliamps(self):
+        return self.getM0Current() * 150
+
+    def getM1CurrentMilliamps(self):
+        return self.getM1Current() * 150
+
+    def getM0Speed(self):
+        self.write(QIK_2S12V10_GET_MOTOR_M0_SPEED)
+        return self.read()
+
+    def getM1Speed(self):
+        self.write(QIK_2S12V10_GET_MOTOR_M1_SPEED)
+        return self.read()
+
+PololuQik2s12v10 = PololuQik2s15v9
