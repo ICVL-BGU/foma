@@ -29,7 +29,7 @@ class JoystickNode(AbstractNode):
 
         self.loading_step = -1
 
-        # RB: turn the feeder back one hole
+        # LB: turn the feeder back one hole
         self.reverse_srv = rospy.ServiceProxy("fish_feeder/reverse", Trigger)
 
         # lidar bypass
@@ -131,8 +131,16 @@ class JoystickNode(AbstractNode):
             except rospy.ServiceException as e:
                 rospy.logerr(f"[joystick_node] Go Home service call failed: {e}")
 
-        #  RB: turn the feeder back one hole (LB is unused)
+        #  RB: feed one hole forward (same as A)
         if BTN_RB and not self.prev_buttons[5]:
+            try:
+                self.feed_srv(TriggerRequest())
+                rospy.loginfo("[joystick_node] Feeding triggered (RB)")
+            except rospy.ServiceException as e:
+                rospy.logerr(f"[joystick_node] Feeder service call failed: {e}")
+
+        #  LB: turn the feeder back one hole
+        if BTN_LB and not self.prev_buttons[4]:
             try:
                 self.reverse_srv(TriggerRequest())
                 rospy.loginfo("[joystick_node] Feeder reversed one hole")
