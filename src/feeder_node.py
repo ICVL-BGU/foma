@@ -13,7 +13,9 @@ class FeederNode(AbstractNode):
 
         rospy.Service('fish_feeder/feed', Trigger, self.feed)
         rospy.Service('fish_feeder/empty', Trigger, self.empty)
+        rospy.Service('fish_feeder/reverse', Trigger, self.reverse)
         self.feed_inc_pub = rospy.Publisher('fish_feeder/feed_inc', TriggerResponse, queue_size=10)
+        self.feed_dec_pub = rospy.Publisher('fish_feeder/feed_dec', TriggerResponse, queue_size=10)
 
         self.__hole_offset_angle = 360 / rospy.get_param('/FEEDER_HOLE_OFFSET_ANGLE_DIVISOR')
 
@@ -28,6 +30,12 @@ class FeederNode(AbstractNode):
         self.feeder.rotate(self.__hole_offset_angle)
         self.feed_inc_pub.publish(TriggerResponse(success = True, message = "Fish feeder fed."))
         return TriggerResponse(success = True, message = "Fish feeder fed.")
+
+    def reverse(self, data: TriggerRequest):
+        """Turn the disc back by one hole (undo a feed, or free a jam)."""
+        self.feeder.rotate(-self.__hole_offset_angle)
+        self.feed_dec_pub.publish(TriggerResponse(success = True, message = "Fish feeder reversed one hole."))
+        return TriggerResponse(success = True, message = "Fish feeder reversed one hole.")
 
     def empty(self, data: TriggerRequest):
         threading.Thread(target=self.__empty).start()

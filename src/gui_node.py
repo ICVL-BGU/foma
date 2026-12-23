@@ -131,6 +131,7 @@ class MainWindow(QMainWindow):
         self.__dim_lights = None
         self.__feed = None
         self.__empty_feeder = None
+        self.__feed_reverse = None
         self.__bypass_lidar = None
         self.__go_home_enable = None
         self.__go_home_active = False
@@ -178,6 +179,7 @@ class MainWindow(QMainWindow):
         self.__BL_layout.addWidget(self.__lights_slider, 1, 0, alignment=Qt.AlignCenter)
         self.__BL_layout.addWidget(self.__feed_button, 0, 1, alignment=Qt.AlignCenter)
         self.__BL_layout.addWidget(self.__feed_loading_button, 1, 1, alignment=Qt.AlignCenter)
+        self.__BL_layout.addWidget(self.__feed_back_button, 2, 1, alignment=Qt.AlignCenter)
         self.__BL_layout.addWidget(self.__manual_control_button, 0, 2, alignment=Qt.AlignCenter)
         self.__BL_layout.addWidget(self.__go_home_button, 1, 2, alignment=Qt.AlignCenter)
         self.__BL_layout.addWidget(self.__show_fish_direction_cb, 0, 3, 1, 1, alignment=Qt.AlignCenter)
@@ -253,6 +255,13 @@ class MainWindow(QMainWindow):
         self.__feed_button.setText("Feed")
         self.__feed_button.clicked.connect(lambda: self.__on_feed_click())
         self.__feed_button.setDisabled(True)
+
+        # Feed Back button: turn the feeder back one hole
+        self.__feed_back_button = QPushButton()
+        self.__feed_back_button.setText("Feed Back")
+        self.__feed_back_button.setToolTip("Turn the feeder back by one hole")
+        self.__feed_back_button.clicked.connect(lambda: self.__on_feed_back_click())
+        self.__feed_back_button.setDisabled(True)
 
         # Lights slider init
         self.__lights_slider = QSlider(Qt.Horizontal)
@@ -423,6 +432,7 @@ class MainWindow(QMainWindow):
         rospy.Subscriber('motor_control/speed', TwistStamped, self.__update_foma_speed, queue_size=1, tcp_nodelay=True)
         rospy.Subscriber('go_home/enabled', Bool, self.__on_go_home_state, queue_size=1, tcp_nodelay=True)
         rospy.Subscriber('fish_feeder/feed_inc', TriggerResponse, self.__update_feeder_status, queue_size=1, tcp_nodelay=True)
+        rospy.Subscriber('fish_feeder/feed_dec', TriggerResponse, self.__update_feeder_reverse, queue_size=1, tcp_nodelay=True)
         self.__motor_control_twist = rospy.Publisher('motor_control/twist', Twist, queue_size=1, tcp_nodelay=True)
         self.__motor_control_dir = rospy.Publisher('motor_control/angle', Float32, queue_size=1, tcp_nodelay=True)
         self.__motor_control_vector = rospy.Publisher('motor_control/vector', Vector3, queue_size=1, tcp_nodelay=True)
@@ -599,6 +609,19 @@ class MainWindow(QMainWindow):
         else:
             self.logwarn(f"Feeder reported failure: {msg.message}")
 
+    def __update_feeder_reverse(self, msg: TriggerResponse):
+        """Feeder turned back one hole: count one feed less (not below 0)."""
+        if msg.success:
+            try:
+                text = self.__times_fed_value_label.text()
+                times_fed = max(0, (int(text) if text != "N/A" else 0) - 1)
+                self.__times_fed_value_label.setText(str(times_fed))
+                self.__log_event("feeder_reversed", f"Feeder reversed one hole. Total times fed: {times_fed}")
+            except ValueError:
+                self.logwarn("Received invalid times fed value from feeder reverse update")
+        else:
+            self.logwarn(f"Feeder reported failure: {msg.message}")
+
     def __on_go_home_state(self, msg: Bool):
         self.go_home_state_signal.emit(bool(msg.data))
 
@@ -674,6 +697,7 @@ class MainWindow(QMainWindow):
 
         empty_button = QPushButton("Empty Feeder")
         start_load_button = QPushButton("Start Load")
+        back_button = QPushButton("Back One Hole")
         step_label = QLabel()
         enter_label = QLabel("Press Enter to continue")
         step_label.setVisible(False)
@@ -693,9 +717,11 @@ class MainWindow(QMainWindow):
         control_layout.addWidget(start_load_button, 1, 0)
         control_layout.addWidget(step_label, 2, 0)
         control_layout.addWidget(enter_label, 3, 0)
+        control_layout.addWidget(back_button, 4, 0)
 
         empty_button.pressed.connect(empty_feeder)
         start_load_button.pressed.connect(on_start_click)
+        back_button.pressed.connect(lambda: self.__on_feed_back_click())
 
         self.__feeding_load_window.setLayout(control_layout)
         self.__feeding_load_window.show()
@@ -706,6 +732,7 @@ class MainWindow(QMainWindow):
             services = [
                 ('__feed',                    'fish_feeder/feed',        Trigger),
                 ('__empty_feeder',            'fish_feeder/empty',       Trigger),
+                ('__feed_reverse',            'fish_feeder/reverse',     Trigger),
                 ('__dim_lights',              'light_dimmer/change',     Float),
                 ('__motor_control_system_check','motor_control/system_check', Check),
                 ('__motor_set_speed',        'motor_control/set_speed', Float),
@@ -1059,6 +1086,17 @@ class MainWindow(QMainWindow):
             self.logerr("Empty feeder service unavailable")
             self.__empty_feeder = None
 
+        # 1c) fish_feeder/reverse
+        reverse_proxy = status.get('__feed_reverse')
+        if self.__feed_reverse is None and reverse_proxy is not None:
+            self.loginfo("Feeder reverse service available - enabling Feed Back")
+            self.__feed_back_button.setDisabled(False)
+            self.__feed_reverse = reverse_proxy
+        elif self.__feed_reverse is not None and reverse_proxy is None:
+            self.logerr("Feeder reverse service unavailable - disabling Feed Back")
+            self.__feed_back_button.setDisabled(True)
+            self.__feed_reverse = None
+
         # 2) light_dimmer/change
         lights_proxy = status.get('__dim_lights')
         if self.__dim_lights is None and lights_proxy is not None:
@@ -1127,6 +1165,12 @@ class MainWindow(QMainWindow):
             self.__feed()
             self.__log_event("feeding", "Manual feed triggered")
             # self.__times_fed_value_label.setText(str(int(self.__times_fed_value_label.text()) + 1))
+
+    def __on_feed_back_click(self):
+        """Turn the feeder back one hole (the counter drops via feed_dec)."""
+        if self.__feed_reverse is not None:
+            self.__feed_reverse()
+            self.__log_event("feeding_reverse", "Manual feed back triggered")
 
     def __on_lights_change(self, val):
         """Wrapper for lights change to log event"""
