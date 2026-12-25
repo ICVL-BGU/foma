@@ -42,7 +42,7 @@ class MotorControl(Serial):
         #set controllers to different IDs to avoid collision due to daisy-chain connection
         self.motorTopBottom.turnOn()
         self.motorRightLeft.turnOn()
-        sleep(0.01)
+        sleep(0.05)  # let the controllers boot before talking to them
 
         self.__ensure_watchdog(serial_timeout)
 
@@ -54,20 +54,28 @@ class MotorControl(Serial):
     def __ensure_watchdog(self, seconds):
         changed = False
         for qik in (self.motorTopBottom, self.motorRightLeft):
+            name = f"qik 0x{qik._addr:02X}"
             try:
-                changed = qik.ensureSerialTimeout(seconds) or changed
+                status = qik.ensureSerialTimeout(seconds)
             except Exception as e:
                 print(f"MotorControl: WARNING, motor watchdog not set: {e}")
+                continue
+            if status == "written":
+                print(f"MotorControl: {name}: motor watchdog set to {seconds:.2f}s")
+            elif status == "unconfirmed":
+                print(f"MotorControl: {name}: motor watchdog sent ({seconds:.2f}s) but the "
+                      f"controller never replied - check its TX -> Pi RX wire")
+            changed = changed or status != "ok"
         if changed:
             # The guide doesn't say whether new values apply before a reset, so
             # reset to be sure; a reset also leaves the motors stopped.
-            print(f"MotorControl: motor watchdog set to ~{seconds:.2f}s, resetting controllers")
+            print("MotorControl: resetting motor controllers to apply the watchdog")
             for qik in (self.motorTopBottom, self.motorRightLeft):
                 qik.turnOff()
             sleep(0.01)
             for qik in (self.motorTopBottom, self.motorRightLeft):
                 qik.turnOn()
-            sleep(0.01)
+            sleep(0.05)
 
     def stop(self):
         self.motorTopBottom.stop()

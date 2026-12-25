@@ -158,29 +158,61 @@ class PololuQik:
                     best = (t, (m << 4) | l)
         return best[1] if best else 0x7F
 
+    def _query(self, cmd, wait=0.1):
+        """Send a command that expects a one-byte reply. Drops stale input
+        first and waits up to `wait` s (the normal 20 ms read timeout can be
+        too short). Returns the reply byte as an int, or None if none came."""
+        ser = self.serial
+        if hasattr(ser, "reset_input_buffer"):
+            ser.reset_input_buffer()
+        old = getattr(ser, "timeout", None)
+        try:
+            if old is not None:
+                ser.timeout = wait
+            self.write(cmd)
+            reply = self.read()
+        finally:
+            if old is not None:
+                ser.timeout = old
+        return reply[0] if reply else None
+
+    def _getParam(self, parameter):
+        return self._query((QIK_GET_CONFIGURATION_PARAMETER, parameter))
+
     def _setParam(self, parameter, value):
-        ret = self.setConfigurationParameter(parameter, value)
-        if not ret or ret[0] != 0:
-            raise IOError(f"qik 0x{self._addr:02X}: setting parameter {parameter} failed ({ret!r})")
+        """Returns True if the qik confirmed, False if it sent no reply (the
+        value was still sent). Raises if the qik rejected it."""
+        ret = self._query((QIK_SET_CONFIGURATION_PARAMETER, parameter, value, 0x55, 0x2A))
+        if ret is None:
+            return False
+        if ret != 0:
+            reason = {1: "bad parameter", 2: "bad value"}.get(ret, ret)
+            raise IOError(f"qik 0x{self._addr:02X}: parameter {parameter} rejected ({reason})")
+        return True
 
     def ensureSerialTimeout(self, seconds):
         """Hardware watchdog: the qik stops its motors by itself when no valid
         command arrives for `seconds`, even if the Pi loses power. Needs bit 0
         ("stop motors on serial error") of parameter 2 set, default on.
         Parameters live in non-volatile memory, so they are written only if
-        they differ. Returns True if anything was written."""
-        changed = False
+        they differ - or always, if the qik doesn't answer reads (then they
+        can't be compared).
+
+        Returns "ok" (already set), "written" (written and confirmed) or
+        "unconfirmed" (sent, but the qik never replied)."""
         value = self.encodeSerialTimeout(seconds)
-        current = self.getConfigurationParameter(QIK_CONFIG_SERIAL_TIMEOUT)
-        if not (current and current[0] == value):
-            self._setParam(QIK_CONFIG_SERIAL_TIMEOUT, value)
-            changed = True
-        shutdown = self.getConfigurationParameter(QIK_CONFIG_SHUT_DOWN_MOTORS_ON_ERROR)
-        if not (shutdown and shutdown[0] & 0x01):
-            self._setParam(QIK_CONFIG_SHUT_DOWN_MOTORS_ON_ERROR,
-                           (shutdown[0] if shutdown else 0) | 0x01)
-            changed = True
-        return changed
+        targets = []
+        cur = self._getParam(QIK_CONFIG_SERIAL_TIMEOUT)
+        if cur != value:
+            targets.append((QIK_CONFIG_SERIAL_TIMEOUT, value))
+        sd = self._getParam(QIK_CONFIG_SHUT_DOWN_MOTORS_ON_ERROR)
+        if sd is None or not sd & 0x01:
+            # No reply: 1 is the qik's default (stop on serial errors).
+            targets.append((QIK_CONFIG_SHUT_DOWN_MOTORS_ON_ERROR, (sd or 0) | 0x01))
+        if not targets:
+            return "ok"
+        confirmed = [self._setParam(p, v) for p, v in targets]
+        return "written" if all(confirmed) else "unconfirmed"
 
 
 class PololuQik2s9v1(PololuQik):
