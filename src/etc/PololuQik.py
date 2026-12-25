@@ -140,6 +140,48 @@ class PololuQik:
         self.setM0Speed(m0Speed)
         self.setM1Speed(m1Speed)
 
+    def stop(self):
+        self.setSpeeds(0, 0)
+
+    @staticmethod
+    def encodeSerialTimeout(seconds):
+        """Encode a serial-timeout value (qik 2s15v9 guide, param 3):
+        timeout = 0.25 s * L * 2^M, L = low 4 bits, M = next 3 bits.
+        Returns the smallest encodable value >= seconds (0 disables it)."""
+        if seconds <= 0:
+            return 0
+        best = None
+        for m in range(8):
+            for l in range(1, 16):
+                t = 0.25 * l * (2 ** m)
+                if t >= seconds and (best is None or t < best[0]):
+                    best = (t, (m << 4) | l)
+        return best[1] if best else 0x7F
+
+    def _setParam(self, parameter, value):
+        ret = self.setConfigurationParameter(parameter, value)
+        if not ret or ret[0] != 0:
+            raise IOError(f"qik 0x{self._addr:02X}: setting parameter {parameter} failed ({ret!r})")
+
+    def ensureSerialTimeout(self, seconds):
+        """Hardware watchdog: the qik stops its motors by itself when no valid
+        command arrives for `seconds`, even if the Pi loses power. Needs bit 0
+        ("stop motors on serial error") of parameter 2 set, default on.
+        Parameters live in non-volatile memory, so they are written only if
+        they differ. Returns True if anything was written."""
+        changed = False
+        value = self.encodeSerialTimeout(seconds)
+        current = self.getConfigurationParameter(QIK_CONFIG_SERIAL_TIMEOUT)
+        if not (current and current[0] == value):
+            self._setParam(QIK_CONFIG_SERIAL_TIMEOUT, value)
+            changed = True
+        shutdown = self.getConfigurationParameter(QIK_CONFIG_SHUT_DOWN_MOTORS_ON_ERROR)
+        if not (shutdown and shutdown[0] & 0x01):
+            self._setParam(QIK_CONFIG_SHUT_DOWN_MOTORS_ON_ERROR,
+                           (shutdown[0] if shutdown else 0) | 0x01)
+            changed = True
+        return changed
+
 
 class PololuQik2s9v1(PololuQik):
     def __init__(self, serial, resetPin, addr = 0x0A, multi_device = False):
