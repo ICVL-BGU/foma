@@ -33,6 +33,9 @@ class JoystickNode(AbstractNode):
 
         self.loading_step = -1
 
+        # LB: turn the feeder back one hole
+        self.reverse_srv = rospy.ServiceProxy("fish_feeder/reverse", Trigger)
+
         # lidar bypass
         self.lidar_srv = rospy.ServiceProxy("motor_control/bypass_lidar", SetBool)
         self.lidar_bypassed = False   
@@ -171,15 +174,21 @@ class JoystickNode(AbstractNode):
             except rospy.ServiceException as e:
                 rospy.logerr(f"[joystick_node] Go Home service call failed: {e}")
 
-        #  LB/RB: simple speed control example 
-        if BTN_LB and not self.prev_buttons[4]:
-            self.current_speed = max(0.2, self.current_speed - 0.2)
-            self.speed_srv(self.current_speed)
-            rospy.loginfo(f"[joystick_node] Speed down: {self.current_speed:.2f}")
+        #  RB: feed one hole forward (same as A)
         if BTN_RB and not self.prev_buttons[5]:
-            self.current_speed = min(2.0, self.current_speed + 0.2)
-            self.speed_srv(self.current_speed)
-            rospy.loginfo(f"[joystick_node] Speed up: {self.current_speed:.2f}")
+            try:
+                self.feed_srv(TriggerRequest())
+                rospy.loginfo("[joystick_node] Feeding triggered (RB)")
+            except rospy.ServiceException as e:
+                rospy.logerr(f"[joystick_node] Feeder service call failed: {e}")
+
+        #  LB: turn the feeder back one hole
+        if BTN_LB and not self.prev_buttons[4]:
+            try:
+                self.reverse_srv(TriggerRequest())
+                rospy.loginfo("[joystick_node] Feeder reversed one hole")
+            except rospy.ServiceException as e:
+                rospy.logerr(f"[joystick_node] Feeder reverse service call failed: {e}")
 
         if BTN_BACK and not self.prev_buttons[6]:
             try:
