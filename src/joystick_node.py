@@ -80,12 +80,20 @@ class JoystickNode(AbstractNode):
         except rospy.ServiceException as e:
             rospy.logerr(f"[joystick_node] motor_control/set_mode failed: {e}")
 
+    def set_speed(self, speed):
+        try:
+            self.speed_srv(speed)
+        except rospy.ServiceException as e:
+            rospy.logerr(f"[joystick_node] motor_control/set_speed failed: {e}")
+
     def take_control(self):
         """Joystick overrides whoever drives now; remembers a trial to resume."""
         if self.mode == "joystick":
             return
         self.resume_mode = self.mode if self.mode == "trial" else None
         self.set_motor_mode("joystick")       # fish commands ignored from here
+        # Pause leaves the speed at 0: taking control must give a speed to drive with.
+        self.set_speed(1.0)
         self.mode_pub.publish(String("joystick"))
         rospy.loginfo("[joystick_node] Switched to joystick mode")
 
@@ -168,7 +176,9 @@ class JoystickNode(AbstractNode):
         if BTN_Y and not self.prev_buttons[3]:
             try:
                 self.stop_motion()  # stop before switching modes
-                self.take_control()  # Go Home must not race the fish either
+                # No take_control: motor_control ignores the fish while Go Home
+                # runs, and whoever drove before (fish or joystick) drives again
+                # when it ends.
                 self.go_home_srv(not self.go_home_active)
                 rospy.loginfo(f"[joystick_node] Go Home toggled to: {not self.go_home_active}")
             except rospy.ServiceException as e:

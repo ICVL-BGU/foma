@@ -26,6 +26,13 @@ class MotorControlNode(AbstractNode):
         # before the subscribers, which feed it.
         self.__rotator = Rotator(self.__rotator_command)
 
+        # An operator routine (Go Home, Go To) always beats the fish: while
+        # go_home/enabled is True the fish is ignored, and it drives again
+        # when the routine ends. Created before the fish subscriber.
+        self.__go_home_active = False
+        self.__go_home_sub = rospy.Subscriber('go_home/enabled', Bool, self.__on_go_home,
+                                              queue_size=1)
+
         self.__speed_publisher = rospy.Publisher('motor_control/speed', TwistStamped, queue_size=10, tcp_nodelay=True)
         
         rospy.Subscriber('fish_detection/state', TwistStamped, self.__handle_fish_direction, queue_size=1, tcp_nodelay=True)
@@ -538,8 +545,18 @@ class MotorControlNode(AbstractNode):
         self.__desired_v = 0.0
         self.__last_cmd_time = rospy.Time.now()
 
+    def __on_go_home(self, msg: Bool):
+        self.__go_home_active = bool(msg.data)
+
+    def __operator_routine_active(self):
+        '''True while a quarter turn, Go Home or Go To owns the motors. A
+        latched True from a go_home_node that died does not count.'''
+        if self.__rotator.active:
+            return True
+        return self.__go_home_active and self.__go_home_sub.get_num_connections() > 0
+
     def __handle_fish_direction(self, msg: TwistStamped):
-        if self._mode != 'trial' or self.__rotator.active:
+        if self._mode != 'trial' or self.__operator_routine_active():
             return
         
         # Get fish location
