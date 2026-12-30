@@ -15,6 +15,10 @@ LIDAR_STALE_S: 0.03
 LIDAR_STALE_S_STATION: 0.1
 # Trial time-up popup: Reset is applied if no one presses Snooze within this (s).
 TRIAL_UP_AUTO_RESET_S: 30
+# Robot Pi logins the start/test scripts try, in order (first one that works
+# is cached in ~/.config/foma/pi_ssh). No passwords here: the first run sets
+# up password-free SSH and asks for the password once.
+PI_SSH_CANDIDATES: [foma@1.1.2.99, icvl@1.1.2.99, foma@1.1.2.100, icvl@1.1.2.100]
 
 DIMMER_PORT: /dev/light_dimmer
 DIMMER_PORT_SPEED: 115200

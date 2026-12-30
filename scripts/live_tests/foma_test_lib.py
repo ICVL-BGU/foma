@@ -22,8 +22,10 @@ import threading
 import time
 import traceback
 
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+import foma_system  # noqa: E402
+
 ROS_SETUP = ["/opt/ros/noetic/setup.bash", os.path.expanduser("~/ros_ws/devel/setup.bash")]
-PI_WS = "~/ros_ws/src/foma"
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 LOG_DIR = os.path.expanduser("~/foma_test_logs")
 
@@ -238,112 +240,59 @@ class TestRun:
 
     def pi_commit(self):
         if not self.pi_ssh:
-            return "unknown (no SSH address)"
-        out = self.ssh(f"cd {PI_WS} && git rev-parse --abbrev-ref HEAD && git log -1 --format='%h %s'",
-                       timeout=10)
-        return " ".join(out.split("\n")) if out else "unknown (SSH failed)"
-
-    # SSH / launch ----------------------------------------------------------
-    def get_pi_ssh(self):
-        if self.pi_ssh:
-            return self.pi_ssh
-        self.pi_ssh = os.environ.get("FOMA_PI_SSH", "").strip()
-        if not self.pi_ssh and not self.yes:
-            self.pi_ssh = self.prompt("Pi SSH address (user@host), or Enter to skip:")
-        if not self.pi_ssh:
-            self.say("No Pi SSH address: Pi checks over SSH are skipped. "
-                     "Tip: export FOMA_PI_SSH=user@host")
-        return self.pi_ssh
+            return "unknown (no SSH to the Pi)"
+        rc, out = foma_system.ssh(self.pi_ssh, f"cd {foma_system.PI_REPO} && "
+                                  "git rev-parse --abbrev-ref HEAD && git log -1 --format='%h %s'",
+                                  timeout=10)
+        return " ".join(out.split("\n")) if rc == 0 and out else "unknown (SSH failed)"
 
     def ssh(self, command, timeout=15):
         """Run a command on the Pi; return stdout or '' on failure."""
         if not self.pi_ssh:
             return ""
-        try:
-            r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
-                                self.pi_ssh, command],
-                               capture_output=True, text=True, timeout=timeout)
-            return r.stdout.strip()
-        except Exception:
-            return ""
+        rc, out = foma_system.ssh(self.pi_ssh, command, timeout=timeout)
+        return out if rc == 0 else ""
 
-    def ros_up(self, need_station=True, need_pi=True):
-        """Check roscore and nodes; offer to start what is missing."""
-        import rosgraph
-        if not rosgraph.is_master_online():
-            self.say(f"roscore not reachable at {os.environ.get('ROS_MASTER_URI')}")
-            if not self.ask("Start roscore here?"):
-                raise SystemExit("roscore needed")
-            self.started.append(self._spawn(["roscore"], "roscore"))
-            for _ in range(30):
-                if rosgraph.is_master_online():
-                    break
-                time.sleep(0.5)
-            else:
-                raise SystemExit("roscore did not start")
-        self.get_pi_ssh()
-        if need_pi:
-            missing = self.missing(PI_NODES)
-            if missing:
-                self.say(f"Robot nodes missing: {missing}")
-                if self.pi_ssh and self.ask("Start foma.launch on the Pi over SSH?"):
-                    src = "; ".join(f"source {p}" for p in ("/opt/ros/noetic/setup.bash",
-                                                            "~/ros_ws/devel/setup.bash"))
-                    # bash -i: the Pi's ~/.bashrc sets ROS_MASTER_URI / ROS_IP.
-                    cmd = ["ssh", "-tt", "-o", "ConnectTimeout=5", self.pi_ssh,
-                           f"bash -ic '{src}; roslaunch foma foma.launch'"]
-                    self.started.append(self._spawn(cmd, "pi_foma_launch"))
-                    self.pi_started = True
-                    self.wait_nodes(PI_NODES, 60)
-        if need_station:
-            missing = self.missing(STATION_NODES)
-            if missing:
-                self.say(f"Station nodes missing: {missing}")
-                if self.ask("Start station.launch here?"):
-                    self.started.append(self._spawn(["roslaunch", "foma", "station.launch"],
-                                                    "station_launch"))
-                    self.wait_nodes(STATION_NODES, 90)
-
-    def _spawn(self, cmd, label):
-        path = os.path.join(LOG_DIR, f"{os.path.basename(self.log_path)[:-4]}_{label}.out")
-        self.say(f"Starting {label}: output in {path}")
-        return subprocess.Popen(cmd, stdout=open(path, "w"), stderr=subprocess.STDOUT,
-                                stdin=subprocess.DEVNULL, preexec_fn=os.setsid)
+    def ros_up(self, need_station=True, fake_fish=True):
+        """Find the Pi, sync its code, build, start roscore / foma.launch /
+        station.launch as needed (all via foma_system), then replace the
+        real fish camera with a recorded video (no fish needed)."""
+        self.pi_ssh = foma_system.find_pi(yes=self.yes)
+        if self.pi_ssh:
+            foma_system.sync_pi(self.pi_ssh, yes=self.yes)
+        else:
+            self.say("No SSH to the Pi: robot-side checks will fail or be skipped.")
+        if not foma_system.build(self.pi_ssh):
+            self.say("catkin_make failed somewhere: continuing with what is built.")
+        sysm = self.system = foma_system.System()
+        if not sysm.master_up():
+            raise SystemExit("roscore did not start")
+        if self.pi_ssh:
+            sysm.start_pi(self.pi_ssh)
+        if need_station and self.missing(STATION_NODES):
+            self.say(f"Station nodes missing: {self.missing(STATION_NODES)}; starting station.launch")
+            sysm.start_station(wait_nodes=STATION_NODES)
+        if fake_fish:
+            self.fake_fish = True
+            if "/video_camera_node" in sysm.nodes():
+                subprocess.run(["rosnode", "kill", "/video_camera_node"], capture_output=True)
+                self.say("Real fish camera stopped (restart foma.launch to get it back).")
+            sysm.spawn(["python3", os.path.join(os.path.dirname(__file__), "fake_fish_camera.py")],
+                       "fake_fish_camera")
+            time.sleep(3)
 
     def missing(self, nodes):
-        import rosnode
-        try:
-            up = set(rosnode.get_node_names())
-        except Exception:
-            return list(nodes)
+        up = foma_system.System.nodes()
+        nodes = [n for n in nodes if not (getattr(self, "fake_fish", False)
+                                          and n == "/video_camera_node")]
         return [n for n in nodes if n not in up]
 
-    def wait_nodes(self, nodes, timeout):
-        end = time.time() + timeout
-        while time.time() < end:
-            m = self.missing(nodes)
-            if not m:
-                self.say("All nodes up.")
-                return True
-            time.sleep(2)
-        self.say(f"Still missing after {timeout}s: {self.missing(nodes)}")
-        return False
-
     def stop_started(self):
-        if self.pi_started and self.pi_ssh:
-            self.ssh("pkill -INT -f 'roslaunch foma foma.launch'", timeout=10)
-        for p in reversed(self.started):
-            try:
-                os.killpg(os.getpgid(p.pid), signal.SIGINT)
-                p.wait(timeout=15)
-            except Exception:
-                try:
-                    os.killpg(os.getpgid(p.pid), signal.SIGKILL)
-                except Exception:
-                    pass
-        if self.started:
-            self.say(f"Stopped {len(self.started)} process(es) this script started.")
-        self.started = []
+        sysm = getattr(self, "system", None)
+        if sysm is not None and sysm.procs:
+            n = len(sysm.procs)
+            sysm.stop()
+            self.say(f"Stopped {n} process(es) this script started.")
 
 
 # ---------------------------------------------------------------- ROS I/O

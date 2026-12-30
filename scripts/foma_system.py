@@ -1,0 +1,380 @@
+#!/usr/bin/env python3
+"""Start the whole FOMA system from the station PC with one command:
+
+    python3 scripts/foma_system.py          (or double-click FOMA.desktop)
+
+1. finds the robot's Pi over SSH (PI_SSH_CANDIDATES in foma_params.yaml);
+   the first time, sets up password-free login (asks for the password once)
+2. checks both computers run the same commit (offers to update the Pi)
+3. runs catkin_make where msg/srv changed (station and Pi)
+4. starts roscore if needed, foma.launch on the Pi, then station.launch
+5. on exit (GUI closed, Ctrl-C, terminal closed) stops both sides
+
+The live tests import this module for the same steps. No passwords are
+stored: the working address is cached in ~/.config/foma/pi_ssh.
+"""
+import glob
+import os
+import re
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+WS = os.path.expanduser("~/ros_ws")
+ROS_SETUP = ["/opt/ros/noetic/setup.bash", os.path.join(WS, "devel/setup.bash")]
+PI_WS = "~/ros_ws"
+PI_REPO = "~/ros_ws/src/foma"
+CACHE = os.path.expanduser("~/.config/foma/pi_ssh")
+LOG_DIR = os.path.expanduser("~/foma_logs")
+PI_NODES = ["/lidar_node", "/motor_control_node", "/video_camera_node", "/feeder_node"]
+SSH_OPTS = ["-o", "ConnectTimeout=4", "-o", "StrictHostKeyChecking=accept-new"]
+
+
+def say(text):
+    print(f"[foma] {text}", flush=True)
+
+
+def ask(question, default=True, yes=False):
+    if yes:
+        return True
+    hint = "[Y/n]" if default else "[y/N]"
+    try:
+        a = input(f"[foma] {question} {hint} ").strip().lower()
+    except EOFError:
+        a = ""
+    return default if not a else a.startswith("y")
+
+
+# ------------------------------------------------------------------ ROS env
+def ensure_ros_env():
+    """Re-run the current script in bash with ROS sourced, if needed."""
+    try:
+        import rospy  # noqa: F401
+        return
+    except ImportError:
+        pass
+    if os.environ.get("FOMA_REEXEC"):
+        say("ERROR: ROS still not importable after sourcing. Is ~/ros_ws built?")
+        sys.exit(2)
+    src = "; ".join(f"source {p}" for p in ROS_SETUP if os.path.exists(p))
+    cmd = f"{src}; FOMA_REEXEC=1 exec python3 {' '.join(shlex.quote(a) for a in sys.argv)}"
+    os.execvp("bash", ["bash", "-c", cmd])
+
+
+# ------------------------------------------------------------------ Pi / SSH
+def candidates():
+    """PI_SSH_CANDIDATES from foma_params.yaml (plain text parse, no ROS)."""
+    path = os.path.join(REPO, "config", "foma_params.yaml")
+    try:
+        text = open(path).read()
+        m = re.search(r"^PI_SSH_CANDIDATES:\s*\[(.*?)\]", text, re.M | re.S)
+        if m:
+            return [c.strip().strip("'\"") for c in m.group(1).split(",") if c.strip()]
+    except OSError:
+        pass
+    return ["foma@1.1.2.99", "icvl@1.1.2.99", "foma@1.1.2.100", "icvl@1.1.2.100"]
+
+
+def local_ips():
+    try:
+        out = subprocess.run(["hostname", "-I"], capture_output=True, text=True, timeout=3).stdout
+        return set(out.split()) | {"127.0.0.1"}
+    except Exception:
+        return {"127.0.0.1"}
+
+
+def ssh_ok(target, batch=True):
+    opts = SSH_OPTS + (["-o", "BatchMode=yes"] if batch else [])
+    try:
+        return subprocess.run(["ssh", *opts, target, "true"], timeout=10,
+                              capture_output=batch).returncode == 0
+    except Exception:
+        return False
+
+
+def port_open(host, port=22):
+    try:
+        with socket.create_connection((host, port), timeout=2):
+            return True
+    except OSError:
+        return False
+
+
+def find_pi(yes=False):
+    """Return a user@host that logs in without a password, or None."""
+    env = os.environ.get("FOMA_PI_SSH", "").strip()
+    cached = open(CACHE).read().strip() if os.path.exists(CACHE) else ""
+    mine = local_ips()
+    tries = [t for t in [env, cached] + candidates() if t]
+    tries = list(dict.fromkeys(t for t in tries if t.split("@")[-1] not in mine))
+    reachable = [t for t in tries if port_open(t.split("@")[-1])]
+    for t in reachable:
+        if ssh_ok(t):
+            _cache(t)
+            say(f"Robot Pi: {t}")
+            return t
+    if not reachable:
+        say(f"No robot Pi answers on SSH (tried {', '.join(tries)}). Is the robot on?")
+        return None
+    # Reachable, but no key login yet: set it up once.
+    say("The Pi answers, but needs a password. Setting up password-free login once.")
+    if not os.path.exists(os.path.expanduser("~/.ssh/id_ed25519.pub")) and \
+            not os.path.exists(os.path.expanduser("~/.ssh/id_rsa.pub")):
+        subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-f",
+                        os.path.expanduser("~/.ssh/id_ed25519")], check=False)
+    for t in reachable:
+        if not ask(f"Try login {t}? (type the Pi password when asked)", yes=False):
+            continue
+        subprocess.run(["ssh-copy-id", *SSH_OPTS, t])
+        if ssh_ok(t):
+            _cache(t)
+            say(f"Robot Pi: {t} (password-free from now on)")
+            return t
+    say("Could not log in to the Pi.")
+    return None
+
+
+def _cache(t):
+    os.makedirs(os.path.dirname(CACHE), exist_ok=True)
+    with open(CACHE, "w") as f:
+        f.write(t + "\n")
+
+
+def ssh(target, command, timeout=60):
+    """Run on the Pi (ROS sourced); return (returncode, output)."""
+    src = f"source /opt/ros/noetic/setup.bash; source {PI_WS}/devel/setup.bash 2>/dev/null"
+    try:
+        r = subprocess.run(["ssh", *SSH_OPTS, "-o", "BatchMode=yes", target,
+                            f"bash -c {shlex.quote(src + '; ' + command)}"],
+                           capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout + r.stderr).strip()
+    except Exception as e:
+        return 1, str(e)
+
+
+# ------------------------------------------------------------------ versions
+def _git(*args):
+    return subprocess.run(["git", "-C", REPO, *args], capture_output=True, text=True).stdout.strip()
+
+
+def station_version():
+    return _git("rev-parse", "--abbrev-ref", "HEAD"), _git("rev-parse", "HEAD")
+
+
+def pi_version(pi):
+    rc, out = ssh(pi, f"cd {PI_REPO} && git rev-parse --abbrev-ref HEAD && git rev-parse HEAD "
+                      f"&& git status --porcelain -uno | wc -l", timeout=15)
+    parts = out.split()
+    return tuple(parts[:3]) if rc == 0 and len(parts) >= 3 else None
+
+
+def sync_pi(pi, yes=False):
+    """Make the Pi run the station's commit (asks first). True if in sync."""
+    branch, commit = station_version()
+    v = pi_version(pi)
+    if v is None:
+        say(f"Could not read the Pi's git state in {PI_REPO}.")
+        return False
+    pbranch, pcommit, dirty = v
+    if pcommit == commit:
+        say(f"Pi and station both on {branch} {commit[:7]}.")
+        return True
+    say(f"Station: {branch} {commit[:7]}   Pi: {pbranch} {pcommit[:7]}")
+    if int(dirty):
+        say("The Pi has uncommitted changes: not updating it. Sort that out by hand.")
+        return False
+    if _git("status", "--porcelain", "-uno"):
+        say("Note: the station has uncommitted changes; the Pi can only get the committed version.")
+    if not ask(f"Update the Pi to {branch} {commit[:7]}?", yes=yes):
+        return False
+    rc, out = ssh(pi, f"cd {PI_REPO} && git fetch -q origin && git checkout -q {shlex.quote(branch)} "
+                      f"&& git merge -q --ff-only origin/{shlex.quote(branch)} && git rev-parse HEAD",
+                  timeout=120)
+    if rc != 0 or not out.strip().endswith(commit):
+        say(f"Pi update failed or the commit is not pushed yet:\n{out}")
+        return False
+    say("Pi updated.")
+    return True
+
+
+# ------------------------------------------------------------------ build
+BUILD_CHECK = r'''
+src={repo}; gen={ws}/devel/lib/python3/dist-packages/foma
+for f in $src/msg/*.msg $src/srv/*.srv; do
+  n=$(basename "$f"); n=${{n%.*}}; d=$(basename $(dirname "$f"))
+  g=$gen/$d/_$n.py
+  if [ ! -f "$g" ] || [ "$f" -nt "$g" ]; then echo STALE $n; fi
+done
+'''
+
+
+def build_needed_local():
+    gen = os.path.join(WS, "devel/lib/python3/dist-packages/foma")
+    stale = []
+    for f in glob.glob(os.path.join(REPO, "msg/*.msg")) + glob.glob(os.path.join(REPO, "srv/*.srv")):
+        kind = os.path.basename(os.path.dirname(f))
+        g = os.path.join(gen, kind, "_" + os.path.splitext(os.path.basename(f))[0] + ".py")
+        if not os.path.exists(g) or os.path.getmtime(f) > os.path.getmtime(g):
+            stale.append(os.path.basename(f))
+    return stale
+
+
+def build(pi=None):
+    ok = True
+    stale = build_needed_local()
+    if stale:
+        say(f"Station: messages changed ({', '.join(stale)}): running catkin_make...")
+        r = subprocess.run(["bash", "-c", f"source /opt/ros/noetic/setup.bash; cd {WS} && catkin_make"],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            say("Station catkin_make FAILED:\n" + r.stdout[-2000:] + r.stderr[-2000:])
+            ok = False
+    if pi:
+        rc, out = ssh(pi, BUILD_CHECK.format(repo=PI_REPO, ws=PI_WS), timeout=20)
+        if "STALE" in out:
+            say("Pi: messages changed: running catkin_make (can take a few minutes)...")
+            rc, out = ssh(pi, f"cd {PI_WS} && catkin_make", timeout=1800)
+            if rc != 0:
+                say("Pi catkin_make FAILED:\n" + out[-3000:])
+                ok = False
+    return ok
+
+
+# ------------------------------------------------------------------ start / stop
+class System:
+    def __init__(self):
+        self.procs = []
+        self.pi = None
+        self.pi_started = False
+        os.makedirs(LOG_DIR, exist_ok=True)
+        self.stamp = time.strftime("%Y%m%d_%H%M%S")
+
+    def spawn(self, cmd, label):
+        path = os.path.join(LOG_DIR, f"{self.stamp}_{label}.log")
+        say(f"Starting {label} (output: {path})")
+        p = subprocess.Popen(cmd, stdout=open(path, "w"), stderr=subprocess.STDOUT,
+                             stdin=subprocess.DEVNULL, preexec_fn=os.setsid)
+        self.procs.append(p)
+        return p
+
+    def master_up(self):
+        import rosgraph
+        if rosgraph.is_master_online():
+            return True
+        self.spawn(["roscore"], "roscore")
+        for _ in range(40):
+            if rosgraph.is_master_online():
+                return True
+            time.sleep(0.5)
+        return False
+
+    @staticmethod
+    def nodes():
+        import rosnode
+        try:
+            return set(rosnode.get_node_names())
+        except Exception:
+            return set()
+
+    def wait_nodes(self, names, timeout):
+        end = time.time() + timeout
+        while time.time() < end:
+            if all(n in self.nodes() for n in names):
+                return True
+            time.sleep(1.5)
+        return False
+
+    def start_pi(self, pi):
+        self.pi = pi
+        if all(n in self.nodes() for n in PI_NODES):
+            say("Robot nodes already running.")
+            return True
+        # bash -i: the Pi's ~/.bashrc sets ROS_MASTER_URI / ROS_IP.
+        src = f"source /opt/ros/noetic/setup.bash; source {PI_WS}/devel/setup.bash"
+        self.spawn(["ssh", "-tt", *SSH_OPTS, pi, f"bash -ic '{src}; roslaunch foma foma.launch'"],
+                   "pi_foma_launch")
+        self.pi_started = True
+        if self.wait_nodes(PI_NODES, 60):
+            say("Robot nodes up.")
+            return True
+        say("Robot nodes did not come up in 60 s: see the pi_foma_launch log.")
+        return False
+
+    def start_station(self, wait_nodes=None):
+        p = self.spawn(["roslaunch", "foma", "station.launch"], "station_launch")
+        if wait_nodes and not self.wait_nodes(wait_nodes, 90):
+            say("Station nodes did not all come up in 90 s: see the station_launch log.")
+        return p
+
+    def stop(self):
+        if self.pi_started and self.pi:
+            say("Stopping the robot nodes...")
+            ssh(self.pi, "pkill -INT -f 'roslaunch foma foma.launch'", timeout=15)
+        for p in reversed(self.procs):
+            try:
+                os.killpg(os.getpgid(p.pid), signal.SIGINT)
+                p.wait(timeout=20)
+            except Exception:
+                try:
+                    os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+                except Exception:
+                    pass
+        self.procs = []
+
+
+def bring_up(yes=False, station=True):
+    """Find Pi, sync, build, start everything. Returns (System, pi)."""
+    pi = find_pi(yes=yes)
+    if pi:
+        sync_pi(pi, yes=yes)
+    if not build(pi):
+        say("Build failed: starting anyway with what is built.")
+    ensure_ros_env()
+    s = System()
+    if not s.master_up():
+        say("roscore did not start.")
+        return s, pi
+    if pi:
+        s.start_pi(pi)
+    else:
+        say("Starting without the robot.")
+    if station:
+        s.start_station()
+    return s, pi
+
+
+def main():
+    ensure_ros_env()
+    s, _pi = bring_up(yes="--yes" in sys.argv)
+
+    def bye(*_):
+        s.stop()
+        sys.exit(0)
+    signal.signal(signal.SIGINT, bye)
+    signal.signal(signal.SIGTERM, bye)
+    signal.signal(signal.SIGHUP, bye)
+    say("FOMA running. Close the GUI (or press Ctrl-C) to stop everything.")
+    seen_gui = False
+    try:
+        while True:
+            time.sleep(2)
+            if any(p.poll() is not None for p in s.procs if "station" in " ".join(map(str, p.args))):
+                say("station.launch ended.")
+                break
+            up = "/gui_node" in s.nodes()
+            if up:
+                seen_gui = True
+            elif seen_gui:
+                say("GUI closed.")
+                break
+    finally:
+        s.stop()
+        say("Everything stopped.")
+
+
+if __name__ == "__main__":
+    main()

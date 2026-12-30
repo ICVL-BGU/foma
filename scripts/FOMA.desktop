@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=FOMA
+Comment=Start the whole FOMA system (robot + station)
+Exec=bash -c 'python3 "$HOME/ros_ws/src/foma/scripts/foma_system.py"; echo; read -p "Press Enter to close."'
+Terminal=true
+Icon=applications-science

@@ -46,8 +46,8 @@ sys.path.insert(0, os.path.join(L.REPO, "src"))
 from etc import trial_data  # noqa: E402
 
 R = L.TestRun("robustness_protocols", "auto")
-L.init_node("foma_live_test_auto")
 R.ros_up()
+L.init_node("foma_live_test_auto")
 
 P = lambda name, default=None: rospy.get_param(name, default)  # noqa: E731
 STALE_STATION = float(P("/LIDAR_STALE_S_STATION", 0.1))

@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=FOMA live test (2026-12-30)
+Exec=bash "$HOME/ros_ws/src/foma/scripts/live_tests/2026-12-30_robustness_protocols/run_all.sh"
+Terminal=true
+Icon=utilities-system-monitor

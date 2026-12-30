@@ -42,8 +42,8 @@ sys.path.insert(0, os.path.join(L.REPO, "src"))
 from etc import trial_data  # noqa: E402
 
 R = L.TestRun("robustness_protocols", "operator")
-L.init_node("foma_live_test_operator")
 R.ros_up()
+L.init_node("foma_live_test_operator")
 
 events = L.Listener("trial_events", TrialEvent)
 mode = L.Listener("control/mode", StringMsg)
