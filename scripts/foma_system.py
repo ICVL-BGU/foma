@@ -495,8 +495,38 @@ def check_python_packages(yes=False):
     return False
 
 
+def update_station(yes=False):
+    """Pull new commits of the current branch from GitHub (fast-forward only).
+    Python cache files (*.pyc) that block the pull are restored first."""
+    def git(*a, timeout=30):
+        return subprocess.run(["git", "-C", REPO, *a], capture_output=True,
+                              text=True, timeout=timeout)
+    try:
+        if git("fetch", "-q", "origin", timeout=60).returncode != 0:
+            warn("Could not reach GitHub: using the code as it is.")
+            return
+        behind = git("rev-list", "--count", "HEAD..@{u}").stdout.strip()
+        if not behind or behind == "0":
+            return
+        say(f"GitHub has {behind} new commit(s) for this branch.")
+        if not ask("Update the station now?", yes=yes):
+            return
+        pyc = [f for f in git("ls-files", "-m").stdout.split() if f.endswith(".pyc")]
+        if pyc:
+            git("checkout", "--", *pyc)
+        r = git("merge", "--ff-only", "@{u}")
+        if r.returncode != 0:
+            error("Update failed (local changes?):\n" + (r.stderr or r.stdout)[-800:])
+            return
+        say("Station updated: restarting with the new code.", "ok")
+        os.execv(sys.executable, [sys.executable] + sys.argv)
+    except Exception as e:
+        warn(f"Could not update the station: {e}")
+
+
 def bring_up(yes=False, station=True):
     """Find Pi, sync, build, start everything. Returns (System, pi)."""
+    update_station(yes=yes)
     check_python_packages(yes=yes)
     pi = find_pi(yes=yes)
     if pi:

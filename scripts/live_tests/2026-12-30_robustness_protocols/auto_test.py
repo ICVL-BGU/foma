@@ -515,7 +515,8 @@ def t_writers_restart():
 def t_hdf5():
     folder = os.path.join(TEST_ROOT, "trial_1")
     if not os.path.isdir(folder):
-        raise L.Skip("writers test did not run")
+        R.note("no recording from the writers test (resumed run): recording one now")
+        t_writers()
     rows_before = {}
     for name in ("foma_speed.csv", "fish_location.csv", "trial_events.csv"):
         p = os.path.join(folder, name)
