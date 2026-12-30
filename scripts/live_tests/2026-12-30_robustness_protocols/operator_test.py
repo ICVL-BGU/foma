@@ -484,6 +484,7 @@ tests = [
     ("fish: real fish detection and driving", t_real_fish, 600),
 ]
 
+R.plan(tests)
 try:
     for name, fn, timeout, *always in tests:
         R.test(name, fn, timeout, always=bool(always and always[0]))

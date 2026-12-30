@@ -71,6 +71,7 @@ class TestRun:
         argv = sys.argv[1:] if argv is None else argv
         self.yes = "--yes" in argv           # answer yes to every question
         self.only = [a for a in argv if not a.startswith("-")]  # test name filter
+        self.kind = kind
         self.fresh = "--fresh" in argv       # ignore earlier progress
         os.makedirs(LOG_DIR, exist_ok=True)
         # Resume: tests that passed (or warned) on this same station commit
@@ -146,6 +147,31 @@ class TestRun:
         except Exception as e:
             self.note(f"could not save progress: {e}")
 
+    def plan(self, tests):
+        """Give the full list [(name, fn, timeout, ...)] for progress and ETA."""
+        self._plan = [(t[0], t[2]) for t in tests
+                      if not self.only or any(o in t[0] for o in self.only)]
+
+    def _expected(self, name, timeout):
+        """Expected seconds: last measured run, else half the timeout."""
+        old = self.progress.get(name, {})
+        return float(old.get("seconds") or timeout * 0.5)
+
+    def _eta(self, name):
+        plan = getattr(self, "_plan", [])
+        names = [n for n, _ in plan]
+        if name not in names:
+            return "", 0.0
+        i = names.index(name)
+        left = sum(self._expected(n, t) for n, t in plan[i + 1:]
+                   if not self._done_before(n))
+        return f"[{i + 1}/{len(plan)}]", left
+
+    def _done_before(self, name):
+        old = self.progress.get(name)
+        return bool(old and old.get("status") in ("PASS", "WARN")
+                    and old.get("commit") == self.local_commit())
+
     def test(self, name, fn, timeout=60.0, always=False):
         """Run fn() in a thread. Return value (str) = PASS detail. Raises:
         AssertionError -> FAIL, Skip -> SKIP, Warn -> WARN, anything else
@@ -158,7 +184,10 @@ class TestRun:
             self.results.append((name, old["status"], f"(earlier run {old.get('when')}) {old.get('detail', '')}", 0.0))
             self.say(f"DONE  {name}  already {old['status']} at {old.get('when')}, skipped")
             return old["status"]
-        self.say(f"--- {name}")
+        idx, left = self._eta(name)
+        exp = self._expected(name, timeout)
+        self.say(f"--- {idx} {name}  (usually ~{exp:.0f}s, max {timeout:.0f}s; "
+                 f"after this ~{left / 60:.1f} min left)")
         box = {}
 
         def run():
@@ -179,7 +208,17 @@ class TestRun:
         t = time.time()
         th = threading.Thread(target=run, daemon=True)
         th.start()
-        th.join(timeout)
+        while th.is_alive() and time.time() - t < timeout:
+            th.join(min(5.0, max(0.1, timeout - (time.time() - t))))
+            if th.is_alive() and self.kind != "operator":   # never over a prompt
+                el = time.time() - t
+                msg = f"    ... {name}: {el:.0f}s (usually ~{exp:.0f}s, gives up at {timeout:.0f}s)"
+                if sys.stdout.isatty():
+                    print(f"\r\033[K\033[90m{msg}\033[0m", end="", flush=True)
+                else:
+                    print(msg, flush=True)
+        if sys.stdout.isatty():
+            print("\r\033[K", end="", flush=True)
         if th.is_alive():
             box["status"], box["detail"] = "FAIL", f"timed out after {timeout:.1f}s"
         dt = time.time() - t
@@ -187,6 +226,7 @@ class TestRun:
         detail = box.get("detail") or ""
         self.results.append((name, status, str(detail), dt))
         self.progress[name] = {"status": status, "detail": str(detail)[:300],
+                               "seconds": round(dt, 1),
                                "commit": self.local_commit(),
                                "when": datetime.datetime.now().strftime("%Y-%m-%d %H:%M")}
         self._save_progress()

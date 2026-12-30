@@ -507,6 +507,26 @@ def bring_up(yes=False, station=True):
     return s, pi
 
 
+def status_line(s, t_start):
+    """One line, rewritten in place every 2 s: what runs and what is missing."""
+    try:
+        names = s.nodes()
+        pi_up = [n for n in PI_NODES if n in names]
+        missing = [n.strip("/") for n in PI_NODES if n not in names] if s.pi else []
+        st = len([n for n in names if n not in PI_NODES and not n.startswith("/rosout")])
+        up = int(time.time() - t_start)
+        line = (f"[foma] running {up // 60:02d}:{up % 60:02d} | station nodes {st} | "
+                f"robot nodes {len(pi_up)}/{len(PI_NODES)}"
+                + (f" | MISSING: {', '.join(missing)}" if missing else " | all OK"))
+        col = _COL["warn"] if missing else _COL["log"]
+        if _TTY:
+            print(f"\r\033[K{col}{line}\033[0m", end="", flush=True)
+        elif up % 30 < 2:
+            print(line, flush=True)
+    except Exception:
+        pass
+
+
 def main():
     ensure_ros_env()
     s, _pi = bring_up(yes="--yes" in sys.argv)
@@ -519,9 +539,12 @@ def main():
     signal.signal(signal.SIGHUP, bye)
     say("FOMA running. Close the GUI (or press Ctrl-C) to stop everything.", "ok")
     seen_gui = False
+    t_start = time.time()
+    station_expected = None
     try:
         while True:
             time.sleep(2)
+            status_line(s, t_start)
             if any(p.poll() is not None for p in s.procs if "station" in " ".join(map(str, p.args))):
                 say("station.launch ended.")
                 break
@@ -532,6 +555,7 @@ def main():
                 say("GUI closed.")
                 break
     finally:
+        print(flush=True)
         s.stop()
         say("Everything stopped.", "ok")
     zip_logs()

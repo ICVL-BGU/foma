@@ -609,6 +609,7 @@ tests = [
     ("lights: off/on", t_lights, 15),
 ]
 
+R.plan(tests)
 try:
     for name, fn, timeout in tests:
         R.test(name, fn, timeout)
