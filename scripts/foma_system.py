@@ -537,7 +537,7 @@ def main():
     signal.signal(signal.SIGINT, bye)
     signal.signal(signal.SIGTERM, bye)
     signal.signal(signal.SIGHUP, bye)
-    say("FOMA running. Close the GUI (or press Ctrl-C) to stop everything.", "ok")
+    say("FOMA is running: use the GUI now. Nothing to do here. (When you finish later, closing the GUI or Ctrl-C here stops everything.)", "ok")
     seen_gui = False
     t_start = time.time()
     station_expected = None
