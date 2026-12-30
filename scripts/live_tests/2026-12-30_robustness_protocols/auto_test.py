@@ -112,11 +112,10 @@ def t_versions():
     local, pi = R.local_commit(), R.pi_commit()
     R.note(f"station: {local}")
     R.note(f"pi:      {pi}")
-    if "unknown" in pi:
-        raise L.Warn("could not read the Pi's commit over SSH")
+    L.expect("unknown" not in pi, "could not read the Pi's commit over SSH")
     lh = local.split()[1] if len(local.split()) > 1 else local
-    if lh not in pi:
-        raise L.Warn(f"station and Pi run different commits (station {lh})")
+    L.expect(lh in pi, f"station and Pi run different commits (station {lh}): "
+             "the robot is not running the code under test")
     if "uncommitted" in local:
         raise L.Warn("station has uncommitted changes")
     return f"same commit {lh}"
