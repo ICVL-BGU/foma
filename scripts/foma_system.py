@@ -34,8 +34,32 @@ PI_NODES = ["/lidar_node", "/motor_control_node", "/video_camera_node", "/feeder
 SSH_OPTS = ["-o", "ConnectTimeout=4", "-o", "StrictHostKeyChecking=accept-new"]
 
 
-def say(text):
-    print(f"[foma] {text}", flush=True)
+# Colours: grey = progress log, bold white = something you must do or
+# answer, yellow = warning, red = error. Plain text when not a terminal.
+_TTY = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+_COL = {"log": "\033[90m", "do": "\033[1;97m", "ok": "\033[1;32m",
+        "warn": "\033[1;33m", "error": "\033[1;31m"}
+_TAG = {"log": "", "do": ">>> ", "ok": "", "warn": "WARNING: ", "error": "ERROR: "}
+
+
+def say(text, level="log"):
+    text = f"[foma] {_TAG[level]}{text}"
+    if _TTY:
+        text = f"{_COL[level]}{text}\033[0m"
+    print(text, flush=True)
+
+
+def do(text):
+    """An instruction for the operator."""
+    say(text, "do")
+
+
+def warn(text):
+    say(text, "warn")
+
+
+def error(text):
+    say(text, "error")
 
 
 def ask(question, default=True, yes=False):
@@ -43,7 +67,8 @@ def ask(question, default=True, yes=False):
         return True
     hint = "[Y/n]" if default else "[y/N]"
     try:
-        a = input(f"[foma] {question} {hint} ").strip().lower()
+        q = f"[foma] >>> {question} {hint} "
+        a = input(f"{_COL['do']}{q}\033[0m" if _TTY else q).strip().lower()
     except EOFError:
         a = ""
     return default if not a else a.startswith("y")
@@ -58,7 +83,7 @@ def ensure_ros_env():
     except ImportError:
         pass
     if os.environ.get("FOMA_REEXEC"):
-        say("ERROR: ROS still not importable after sourcing. Is ~/ros_ws built?")
+        error("ROS still not importable after sourcing. Is ~/ros_ws built?")
         sys.exit(2)
     src = "; ".join(f"source {p}" for p in ROS_SETUP if os.path.exists(p))
     cmd = f"{src}; FOMA_REEXEC=1 exec python3 {' '.join(shlex.quote(a) for a in sys.argv)}"
@@ -118,10 +143,10 @@ def find_pi(yes=False):
             say(f"Robot Pi: {t}")
             return t
     if not reachable:
-        say(f"No robot Pi answers on SSH (tried {', '.join(tries)}). Is the robot on?")
+        error(f"No robot Pi answers on SSH (tried {', '.join(tries)}). Is the robot on?")
         return None
     # Reachable, but no key login yet: set it up once.
-    say("The Pi answers, but needs a password. Setting up password-free login once.")
+    do("The Pi answers, but needs a password. Setting up password-free login once.")
     if not os.path.exists(os.path.expanduser("~/.ssh/id_ed25519.pub")) and \
             not os.path.exists(os.path.expanduser("~/.ssh/id_rsa.pub")):
         subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-f",
@@ -129,12 +154,13 @@ def find_pi(yes=False):
     for t in reachable:
         if not ask(f"Try login {t}? (type the Pi password when asked)", yes=False):
             continue
+        do("Type the Pi password now and press Enter (nothing shows while you type).")
         subprocess.run(["ssh-copy-id", *SSH_OPTS, t])
         if ssh_ok(t):
             _cache(t)
             say(f"Robot Pi: {t} (password-free from now on)")
             return t
-    say("Could not log in to the Pi.")
+    error("Could not log in to the Pi.")
     return None
 
 
@@ -177,7 +203,7 @@ def sync_pi(pi, yes=False):
     branch, commit = station_version()
     v = pi_version(pi)
     if v is None:
-        say(f"Could not read the Pi's git state in {PI_REPO}.")
+        error(f"Could not read the Pi's git state in {PI_REPO}.")
         return False
     pbranch, pcommit, dirty = v
     if pcommit == commit:
@@ -185,17 +211,17 @@ def sync_pi(pi, yes=False):
         return True
     say(f"Station: {branch} {commit[:7]}   Pi: {pbranch} {pcommit[:7]}")
     if int(dirty):
-        say("The Pi has uncommitted changes: not updating it. Sort that out by hand.")
+        warn("The Pi has uncommitted changes: not updating it. Sort that out by hand.")
         return False
     if _git("status", "--porcelain", "-uno"):
-        say("Note: the station has uncommitted changes; the Pi can only get the committed version.")
+        warn("The station has uncommitted changes; the Pi can only get the committed version.")
     if not ask(f"Update the Pi to {branch} {commit[:7]}?", yes=yes):
         return False
     rc, out = ssh(pi, f"cd {PI_REPO} && git fetch -q origin && git checkout -q {shlex.quote(branch)} "
                       f"&& git merge -q --ff-only origin/{shlex.quote(branch)} && git rev-parse HEAD",
                   timeout=120)
     if rc != 0 or not out.strip().endswith(commit):
-        say(f"Pi update failed or the commit is not pushed yet:\n{out}")
+        error(f"Pi update failed or the commit is not pushed yet:\n{out}")
         return False
     say("Pi updated.")
     return True
@@ -231,7 +257,7 @@ def build(pi=None):
         r = subprocess.run(["bash", "-c", f"source /opt/ros/noetic/setup.bash; cd {WS} && catkin_make"],
                            capture_output=True, text=True)
         if r.returncode != 0:
-            say("Station catkin_make FAILED:\n" + r.stdout[-2000:] + r.stderr[-2000:])
+            error("Station catkin_make FAILED:\n" + r.stdout[-2000:] + r.stderr[-2000:])
             ok = False
     if pi:
         rc, out = ssh(pi, BUILD_CHECK.format(repo=PI_REPO, ws=PI_WS), timeout=20)
@@ -239,7 +265,7 @@ def build(pi=None):
             say("Pi: messages changed: running catkin_make (can take a few minutes)...")
             rc, out = ssh(pi, f"cd {PI_WS} && catkin_make", timeout=1800)
             if rc != 0:
-                say("Pi catkin_make FAILED:\n" + out[-3000:])
+                error("Pi catkin_make FAILED:\n" + out[-3000:])
                 ok = False
     return ok
 
@@ -301,13 +327,13 @@ class System:
         if self.wait_nodes(PI_NODES, 60):
             say("Robot nodes up.")
             return True
-        say("Robot nodes did not come up in 60 s: see the pi_foma_launch log.")
+        error("Robot nodes did not come up in 60 s: see the pi_foma_launch log.")
         return False
 
     def start_station(self, wait_nodes=None):
         p = self.spawn(["roslaunch", "foma", "station.launch"], "station_launch")
         if wait_nodes and not self.wait_nodes(wait_nodes, 90):
-            say("Station nodes did not all come up in 90 s: see the station_launch log.")
+            error("Station nodes did not all come up in 90 s: see the station_launch log.")
         return p
 
     def stop(self):
@@ -332,16 +358,16 @@ def bring_up(yes=False, station=True):
     if pi:
         sync_pi(pi, yes=yes)
     if not build(pi):
-        say("Build failed: starting anyway with what is built.")
+        warn("Build failed: starting anyway with what is built.")
     ensure_ros_env()
     s = System()
     if not s.master_up():
-        say("roscore did not start.")
+        error("roscore did not start.")
         return s, pi
     if pi:
         s.start_pi(pi)
     else:
-        say("Starting without the robot.")
+        warn("Starting without the robot.")
     if station:
         s.start_station()
     return s, pi
@@ -357,7 +383,7 @@ def main():
     signal.signal(signal.SIGINT, bye)
     signal.signal(signal.SIGTERM, bye)
     signal.signal(signal.SIGHUP, bye)
-    say("FOMA running. Close the GUI (or press Ctrl-C) to stop everything.")
+    say("FOMA running. Close the GUI (or press Ctrl-C) to stop everything.", "ok")
     seen_gui = False
     try:
         while True:
@@ -373,7 +399,7 @@ def main():
                 break
     finally:
         s.stop()
-        say("Everything stopped.")
+        say("Everything stopped.", "ok")
 
 
 if __name__ == "__main__":
