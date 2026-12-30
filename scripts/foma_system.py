@@ -76,7 +76,7 @@ def candidates():
             return [c.strip().strip("'\"") for c in m.group(1).split(",") if c.strip()]
     except OSError:
         pass
-    return ["foma@1.1.2.99", "icvl@1.1.2.99", "foma@1.1.2.100", "icvl@1.1.2.100"]
+    return ["fov@1.1.2.99"]
 
 
 def local_ips():
