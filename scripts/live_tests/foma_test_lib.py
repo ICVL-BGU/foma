@@ -13,6 +13,7 @@ helpers here:
 """
 import atexit
 import datetime
+import json
 import os
 import signal
 import shlex
@@ -70,7 +71,18 @@ class TestRun:
         argv = sys.argv[1:] if argv is None else argv
         self.yes = "--yes" in argv           # answer yes to every question
         self.only = [a for a in argv if not a.startswith("-")]  # test name filter
+        self.fresh = "--fresh" in argv       # ignore earlier progress
         os.makedirs(LOG_DIR, exist_ok=True)
+        # Resume: tests that passed (or warned) on this same station commit
+        # are not run again. --fresh runs everything.
+        self.progress_path = os.path.join(LOG_DIR, f"{topic}_{kind}.progress.json")
+        self.progress = {}
+        if not self.fresh:
+            try:
+                with open(self.progress_path) as f:
+                    self.progress = json.load(f)
+            except Exception:
+                self.progress = {}
         stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M")
         self.log_path = os.path.join(LOG_DIR, f"{stamp}_{topic}_{kind}.log")
         self._log = open(self.log_path, "w", buffering=1)
@@ -82,6 +94,10 @@ class TestRun:
         self.t0 = time.time()
         self.say(f"FOMA live test: {topic} ({kind})")
         self.say(f"Started {datetime.datetime.now():%Y-%m-%d %H:%M:%S}, log {self.log_path}")
+        done = [n for n, v in self.progress.items() if v.get("status") in ("PASS", "WARN")]
+        if done:
+            self.say(f"Resuming: {len(done)} test(s) already passed earlier are skipped "
+                     f"(run with --fresh to redo all). Progress: {self.progress_path}")
         atexit.register(self.finish)
         signal.signal(signal.SIGINT, self._on_signal)
         signal.signal(signal.SIGTERM, self._on_signal)
@@ -121,12 +137,27 @@ class TestRun:
         return ans
 
     # running tests ---------------------------------------------------------
-    def test(self, name, fn, timeout=60.0):
+    def _save_progress(self):
+        try:
+            tmp = self.progress_path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(self.progress, f, indent=1)
+            os.replace(tmp, self.progress_path)
+        except Exception as e:
+            self.note(f"could not save progress: {e}")
+
+    def test(self, name, fn, timeout=60.0, always=False):
         """Run fn() in a thread. Return value (str) = PASS detail. Raises:
         AssertionError -> FAIL, Skip -> SKIP, Warn -> WARN, anything else
         -> FAIL with the traceback. Over timeout -> FAIL."""
         if self.only and not any(o in name for o in self.only):
             return None
+        old = self.progress.get(name)
+        if (not always and old and old.get("status") in ("PASS", "WARN")
+                and old.get("commit") == self.local_commit()):
+            self.results.append((name, old["status"], f"(earlier run {old.get('when')}) {old.get('detail', '')}", 0.0))
+            self.say(f"DONE  {name}  already {old['status']} at {old.get('when')}, skipped")
+            return old["status"]
         self.say(f"--- {name}")
         box = {}
 
@@ -155,6 +186,10 @@ class TestRun:
         status = box.get("status", "FAIL")
         detail = box.get("detail") or ""
         self.results.append((name, status, str(detail), dt))
+        self.progress[name] = {"status": status, "detail": str(detail)[:300],
+                               "commit": self.local_commit(),
+                               "when": datetime.datetime.now().strftime("%Y-%m-%d %H:%M")}
+        self._save_progress()
         self.say(f"{status:4s}  {name}  ({dt:.1f}s)  {detail}")
         if "tb" in box:
             for line in box["tb"].rstrip().splitlines():
@@ -227,6 +262,12 @@ class TestRun:
 
     # versions --------------------------------------------------------------
     def local_commit(self):
+        if getattr(self, "_commit", None):
+            return self._commit
+        self._commit = self._local_commit()
+        return self._commit
+
+    def _local_commit(self):
         try:
             c = subprocess.run(["git", "-C", REPO, "log", "-1", "--format=%h %s"],
                                capture_output=True, text=True, timeout=5).stdout.strip()

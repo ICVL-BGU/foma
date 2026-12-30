@@ -463,27 +463,30 @@ def t_real_fish():
     return f"detected {det:.0%}, drove {frac:.0%} of 30 s"
 
 
+# Ordered by importance. Everything after the protocol setup needs the
+# running live_test session it creates, so the setup always runs, also
+# when resuming. HDF5 closes the GUI; the real fish is always last.
 tests = [
-    ("protocol: setup at Start", t_protocol_setup, 400),
-    ("gui: single speed arrow", t_single_arrow, 300),
+    ("protocol: setup at Start", t_protocol_setup, 400, True),
     ("feed: ends fish control", t_feed_ends_control, 120),
-    ("time-up: Snooze keeps the trial", t_snooze, 240),
-    ("time-up: automatic Reset + next trial", t_auto_reset, 500),
     ("reset: starts the next trial", t_reset_next_trial, 400),
     ("pause: cancels a quarter turn", t_pause_cancels_turn, 300),
     ("reset: cancels a turn, sends zero", t_reset_cancels_turn, 500),
-    ("pause: during setup, Continue redoes it", t_pause_during_setup, 500),
     ("joystick: X takes and gives back", t_joystick, 150),
     ("lidar: unplug and reconnect", t_lidar_unplug, 300),
+    ("gui: single speed arrow", t_single_arrow, 300),
+    ("time-up: automatic Reset + next trial", t_auto_reset, 500),
+    ("time-up: Snooze keeps the trial", t_snooze, 240),
+    ("pause: during setup, Continue redoes it", t_pause_during_setup, 500),
     ("camera: room camera reconnect", t_ceiling_reconnect, 300),
-    ("hdf5: session packed after Close", t_hdf5_after_close, 900),
     ("camera: real fish camera back", t_real_camera, 120),
+    ("hdf5: session packed after Close", t_hdf5_after_close, 900),
     ("fish: real fish detection and driving", t_real_fish, 600),
 ]
 
 try:
-    for name, fn, timeout in tests:
-        R.test(name, fn, timeout)
+    for name, fn, timeout, *always in tests:
+        R.test(name, fn, timeout, always=bool(always and always[0]))
 finally:
     for lst in (events, mode, gh_res, gh_en, rot_res, lidar_status, rot_act, vec, speed):
         lst.close()
