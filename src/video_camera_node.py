@@ -13,6 +13,17 @@ class VideoCameraNode(AbstractNode):
 
         self.pub = rospy.Publisher('fish_camera/image', CompressedImage, queue_size=10, tcp_nodelay=True)
 
+        self.__open()
+
+        self._jpeg_params = [int(cv2.IMWRITE_JPEG_QUALITY), 80]
+        self.msg = CompressedImage()
+        self.msg.format = "jpeg"
+
+        rospy.on_shutdown(self._on_shutdown)
+
+    REOPEN_AFTER = 20       # consecutive failed frames -> reopen the camera
+
+    def __open(self):
         self.cam = Picamera2()
 
         # STILL configuration with a continuous lores stream for preview/publishing.
@@ -29,15 +40,23 @@ class VideoCameraNode(AbstractNode):
         except Exception:
             rospy.sleep(0.2)
 
-        self._jpeg_params = [int(cv2.IMWRITE_JPEG_QUALITY), 80]
-        self.msg = CompressedImage()
-        self.msg.format = "jpeg"
-
-        rospy.on_shutdown(self._on_shutdown)
+    def __reopen(self):
+        self.logwarn("Camera not delivering frames; reopening it.")
+        self._on_shutdown()
+        try:
+            self.__open()
+            self.loginfo("Camera reopened.")
+        except Exception as e:
+            self.logerr(f"Camera reopen failed: {e}")
+            rospy.sleep(1.0)
 
     def run(self):
         rate = rospy.Rate(rospy.get_param('/FOMA_CAMERA_FPS'))
+        failures = 0
         while not rospy.is_shutdown():
+            if failures >= self.REOPEN_AFTER:
+                failures = 0
+                self.__reopen()
             try:
                 # Non-blocking read from the *lores* stream so the loop never deadlocks.
                 job = self.cam.capture_array(name="lores", wait=False)
@@ -55,10 +74,13 @@ class VideoCameraNode(AbstractNode):
                 self.msg.header.stamp = rospy.Time.now()
                 self.msg.data = buf.tobytes()
                 self.pub.publish(self.msg)
+                failures = 0
 
             except TimeoutError:
+                failures += 1
                 self.logwarn("Camera frame timeout (lores).")
             except Exception as e:
+                failures += 1
                 self.logerr(f"Error capturing/publishing frame: {e}")
 
             rate.sleep()

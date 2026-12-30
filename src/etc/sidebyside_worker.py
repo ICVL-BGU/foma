@@ -276,7 +276,8 @@ def annotate_foma_video(in_path, out_path, fish_csv, speed_csv, foma_loc_csv,
     w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
-    fish = _read_csv(fish_csv)
+    # Rows without a fish (nan, detected = 0) draw nothing.
+    fish = [r for r in _read_csv(fish_csv) if all(math.isfinite(v) for v in r[:4])]
     speed = _read_csv(speed_csv)
     if not fish and not speed:
         cap.release()

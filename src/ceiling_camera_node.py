@@ -4,6 +4,7 @@ import numpy as np
 import shutil
 import subprocess
 import threading
+import time
 from sensor_msgs.msg import CompressedImage
 from abstract_node import AbstractNode
 from etc import jpeg
@@ -90,6 +91,9 @@ class FFmpegRTSPReader:
 
 
 class CeilingCameraNode(AbstractNode):
+    NO_FRAME_S = 3.0        # no frame this long = stream lost: reconnect
+    REOPEN_WAIT_S = 3.0     # between reconnect attempts
+
     def __init__(self):
         super().__init__('ceiling_camera_node', 'Ceiling Camera Node')
         # Prefer global ROOM_RTSP_URL (shared with room_recorder); allow
@@ -100,20 +104,12 @@ class CeilingCameraNode(AbstractNode):
         self._w, self._h = _shape[1], _shape[0]  # publish (w, h)
         self._fps = rospy.get_param('/ROOM_CAMERA_FPS')
 
-        # GPU decode (h264_cuvid) first; fall back to CPU ffmpeg decode if the
-        # NVIDIA path fails to produce frames (plugins missing or no GPU).
-        gpu_ok = shutil.which("ffmpeg") is not None
-        self.cap = FFmpegRTSPReader(self.url, self._w, self._h, use_gpu=gpu_ok)
-        if gpu_ok and self.cap.wait_until_ready():
-            rospy.loginfo("CeilingCamera: using ffmpeg h264_cuvid (GPU decode).")
-        else:
-            self.cap.release()
-            rospy.logwarn("CeilingCamera: GPU decode unavailable, falling back to CPU.")
-            self.cap = FFmpegRTSPReader(self.url, self._w, self._h, use_gpu=False)
-            if not self.cap.wait_until_ready():
-                rospy.logerr("Failed to open RTSP stream. Check ffmpeg & URL.")
-                rospy.signal_shutdown("stream open failed")
-                return
+        # Opened (and reopened) by __open; never give up while the node runs.
+        self.cap = None
+        self.__use_gpu = shutil.which("ffmpeg") is not None
+        if not self.__open():
+            rospy.logerr("CeilingCamera: RTSP stream not available; retrying "
+                         f"every {self.REOPEN_WAIT_S:.0f} s. Check the camera, network and URL.")
 
         if not jpeg.have_turbojpeg():
             rospy.logwarn("CeilingCamera: PyTurboJPEG unavailable, JPEG encode using cv2 (slower).")
@@ -123,6 +119,27 @@ class CeilingCameraNode(AbstractNode):
         self._msg.format = "jpeg"
         rospy.on_shutdown(self._on_shutdown)
 
+    def __open(self):
+        """Start the decoder: GPU (h264_cuvid) first, CPU if the NVIDIA path
+        gives no frames. True once a frame arrived."""
+        if self.cap is not None:
+            self.cap.release()
+            self.cap = None
+        if self.__use_gpu:
+            self.cap = FFmpegRTSPReader(self.url, self._w, self._h, use_gpu=True)
+            if self.cap.wait_until_ready():
+                rospy.loginfo("CeilingCamera: using ffmpeg h264_cuvid (GPU decode).")
+                return True
+            self.cap.release()
+            rospy.logwarn("CeilingCamera: GPU decode unavailable, trying CPU.")
+        self.cap = FFmpegRTSPReader(self.url, self._w, self._h, use_gpu=False)
+        if self.cap.wait_until_ready():
+            rospy.loginfo("CeilingCamera: using CPU decode.")
+            return True
+        self.cap.release()
+        self.cap = None
+        return False
+
     def run(self):
         rospy.loginfo("CeilingCameraNode running…")
         # Publish on each new decoded frame (camera-paced, 25fps) instead of a
@@ -130,11 +147,23 @@ class CeilingCameraNode(AbstractNode):
         # always returns the newest frame, so a slow encode drops frames rather
         # than building backlog.
         last_seq = -1
+        last_frame_t = time.monotonic()
         while not rospy.is_shutdown():
+            if self.cap is None or time.monotonic() - last_frame_t > self.NO_FRAME_S:
+                # Stream lost (network, camera, decoder died): reconnect.
+                rospy.logwarn_throttle(30, "CeilingCamera: no frames; reconnecting to the camera.")
+                if self.__open():
+                    rospy.loginfo("CeilingCamera: camera stream back.")
+                    last_seq = -1
+                    last_frame_t = time.monotonic()
+                else:
+                    rospy.sleep(self.REOPEN_WAIT_S)
+                    continue
             ret, frame, last_seq = self.cap.read_new(last_seq, timeout=1.0)
             if not ret:
                 rospy.logwarn_throttle(5, "Frame drop")
                 continue
+            last_frame_t = time.monotonic()
             try:
                 data = jpeg.encode(frame, quality=80)
             except Exception as e:
@@ -145,7 +174,7 @@ class CeilingCameraNode(AbstractNode):
             self.pub.publish(self._msg)
 
     def _on_shutdown(self):
-        if hasattr(self, 'cap'):
+        if getattr(self, 'cap', None) is not None:
             self.cap.release()
 
 

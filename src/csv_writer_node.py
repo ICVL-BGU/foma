@@ -9,6 +9,7 @@ from geometry_msgs.msg import Twist, Vector3, TwistStamped
 from sensor_msgs.msg import LaserScan
 from foma.msg import FomaLocation
 import math
+import threading
 
 class CSVWriterNode(AbstractNode):
     def __init__(self):
@@ -24,6 +25,9 @@ class CSVWriterNode(AbstractNode):
         self.__data_type = rospy.get_param('~data_type', 'generic')  # foma_location, fish_state, foma_speed, or generic
         
         self.__write = False
+        # Callbacks run in their own threads: one lock around every write and
+        # around closing, so a row is never written into a closed file.
+        self.__lock = threading.Lock()
         self.__init_attributes()
 
         if self.__msg_type == 'LaserScan' and len(self.__fields) <= 1:
@@ -60,7 +64,12 @@ class CSVWriterNode(AbstractNode):
 
     def __start_trial(self):
         # Use the folder path provided by GUI (subject_id parameter now contains folder path)
-        
+        # A start while still writing (GUI restarted mid-trial, double start):
+        # close the previous file first, or every row is written twice.
+        if self.__subscriber is not None or self.__csv_file is not None:
+            self.logwarn("Start while still writing: closing the previous file first.")
+            self.__stop_trial()
+
         if not os.path.exists(self.__folder):
             self.logerr(f"Trial folder does not exist: {self.__folder}")
             return
@@ -90,10 +99,18 @@ class CSVWriterNode(AbstractNode):
         rospy.sleep(0.1)  # Ensure all data is processed
         self.loginfo("Closing CSV file.")
 
-        if self.__csv_file is not None:
-            self.__csv_file.close()
-            self.__csv_file = None
-            self.__csv_writer = None
+        with self.__lock:
+            if self.__csv_file is not None:
+                self.__csv_file.close()
+                self.__csv_file = None
+                self.__csv_writer = None
+
+    def __write_row(self, row):
+        with self.__lock:
+            if not self.__write or self.__csv_writer is None:
+                return
+            self.__csv_writer.writerow(row)
+            self.__csv_file.flush()
 
     def __set_write(self, write: WriteRequest):
         if write.msg == "start":
@@ -113,17 +130,23 @@ class CSVWriterNode(AbstractNode):
         """Write fish state data to CSV"""
         if not self.__write or self.__csv_writer is None:
             return
+        t = state.header.stamp.to_sec()
         if state.twist.angular == Vector3(0, 0, 0):
+            # No fish: recorded only with the detected column, so old files
+            # (4 columns) keep exactly the rows they always had.
+            if len(self.__fields) >= 5:
+                self.__write_row([t, float('nan'), float('nan'), float('nan'), 0])
             return
-        
+
         row = [
-            state.header.stamp.to_sec(),
+            t,
             state.twist.linear.x,
             state.twist.linear.y,
             math.degrees(math.atan2(state.twist.angular.y, state.twist.angular.x))
         ]
-        self.__csv_writer.writerow(row)
-        self.__csv_file.flush()
+        if len(self.__fields) >= 5:
+            row.append(1 if state.twist.linear.z > 0.5 else 0)
+        self.__write_row(row)
 
     def __foma_location_callback(self, location: FomaLocation):
         """Write FOMA location data to CSV"""
@@ -148,8 +171,7 @@ class CSVWriterNode(AbstractNode):
             foma_img_location.x,
             foma_img_location.y
         ]
-        self.__csv_writer.writerow(row)
-        self.__csv_file.flush()
+        self.__write_row(row)
 
     def __foma_speed_callback(self, speed_msg: TwistStamped):
         """Write FOMA speed data to CSV"""
@@ -162,8 +184,7 @@ class CSVWriterNode(AbstractNode):
             speed_msg.twist.linear.y,
             speed_msg.twist.angular.z
         ]
-        self.__csv_writer.writerow(row)
-        self.__csv_file.flush()
+        self.__write_row(row)
 
     def __laser_scan_callback(self, scan: LaserScan):
         """Write LIDAR scan data to CSV"""
@@ -175,8 +196,7 @@ class CSVWriterNode(AbstractNode):
             stamp = rospy.Time.now().to_sec()
 
         row = [stamp] + list(scan.ranges)
-        self.__csv_writer.writerow(row)
-        self.__csv_file.flush()
+        self.__write_row(row)
 
     def __generic_twist_callback(self, msg: TwistStamped):
         """Generic callback for TwistStamped messages"""
@@ -192,8 +212,7 @@ class CSVWriterNode(AbstractNode):
             msg.twist.angular.y,
             msg.twist.angular.z
         ]
-        self.__csv_writer.writerow(row)
-        self.__csv_file.flush()
+        self.__write_row(row)
 
     def __on_shutdown(self):
         self.loginfo("Shutting down CSVWriterNode...")

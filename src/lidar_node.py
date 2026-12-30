@@ -8,6 +8,16 @@ import numpy as np
 import threading
 from std_msgs.msg import Int16MultiArray
 
+# How the scan is kept: a rolling 360-degree buffer, one range per degree,
+# each overwritten when the sensor measures that angle (the head turns about
+# 5.5 times a second). The buffer is published at a fixed 100 Hz.
+# header.stamp is the time of the newest measurement, so consumers can check
+# how current the data is: an old stamp means the LIDAR is not working.
+# Nothing is published before the first measurement (no placeholder ranges).
+PUBLISH_HZ = 100
+RECONNECT_WAIT_S = 1.0
+
+
 class LIDARNode(AbstractNode):
     def __init__(self):
         super().__init__('lidar', 'LIDAR')
@@ -15,78 +25,96 @@ class LIDARNode(AbstractNode):
         self.__blocked_pub = rospy.Publisher('lidar/blocked', Int16MultiArray, queue_size=1, tcp_nodelay=True)
 
         self.__lidar_offset = rospy.get_param('/LIDAR_OFFSET')
+        self.__port = rospy.get_param('/LIDAR_PORT')
+        self.__baud = rospy.get_param('/LIDAR_PORT_SPEED')
         safety_distance = rospy.get_param('/SAFETY_DISTANCE')
         self.__safety_distance_vector = safety_distance / np.cos(np.abs(np.arange(-45, 45) * np.pi / 180))
 
         self.__stop_event = threading.Event()
-        try:
-            self.lidar = RPLidar(None, rospy.get_param('/LIDAR_PORT'),
-                                 baudrate=rospy.get_param('/LIDAR_PORT_SPEED'), timeout=3)
-            self.lidar.stop()
-            rospy.sleep(0.1)
-            self.lidar.start()
-            
-        except RPLidarException as e:
-            self.lidar = None
-            self.logerr(e)
+        self.__lock = threading.Lock()
+        self.__ranges = np.full(360, 15000.0)
+        self.__last_meas = None         # rospy.Time of the newest measurement
+        self.lidar = None
 
         self.scan_msg = LaserScan()
-        self.scan_msg.ranges = np.ones(360)*15000
+        self.scan_msg.header.frame_id = 'lidar'
 
-        if self.lidar:
-            self._scan_thread = threading.Thread(target=self._scan_loop, daemon=True)
-            self._scan_thread.start()
+        # The scan thread connects, reads, and reconnects whenever anything
+        # fails (unplugged, serial error, sensor error), for as long as the
+        # node runs.
+        self._scan_thread = threading.Thread(target=self._scan_loop, daemon=True)
+        self._scan_thread.start()
 
         rospy.on_shutdown(self.__on_shutdown)
 
+    def __connect(self):
+        self.lidar = RPLidar(None, self.__port, baudrate=self.__baud, timeout=3)
+        self.lidar.stop()
+        rospy.sleep(0.1)
+        self.lidar.start()
+
+    def __disconnect(self):
+        lidar, self.lidar = self.lidar, None
+        if lidar is None:
+            return
+        for step in (lidar.stop, lidar.stop_motor, lidar.disconnect):
+            try:
+                step()
+            except Exception:
+                pass
+
     def _scan_loop(self):
-        """Background thread: continuously reads from the lidar and updates scan_msg.ranges."""
-        # Exit the loop if ROS is shutting down or if the stop event is set
+        """Background thread: read measurements into the buffer; on any error
+        drop the connection and connect again."""
+        failures = 0
         while not rospy.is_shutdown() and not self.__stop_event.is_set():
             try:
+                if self.lidar is None:
+                    self.__connect()
+                    if failures:
+                        self.loginfo(f"LIDAR reconnected after {failures} attempt(s).")
+                    failures = 0
                 for _, quality, angle, distance in self.lidar.iter_measurements():
-                    # _, angles, distances = zip(*scan)
-                    if quality > 0:
-                        if distance < 30:
-                            continue
-                        angle = 359 - round(angle + self.__lidar_offset) % 360
-                        self.scan_msg.ranges[angle] = distance
-
-            except RPLidarException as e:
-                self.logerr(e)
-                if str(e).startswith("Failed to connect to the sensor"):
-                    self.lidar.disconnect()
-                    rospy.sleep(0.1)
-                    self.logwarn("Attempting to reconnect to LIDAR...")
-                    self.lidar.connect()
-                else:
-                    self.lidar.stop()
-                    rospy.sleep(0.1)
-                    self.logwarn("Stopping LIDAR due to error, will attempt to restart.")
-                    self.lidar.start()
-                rospy.sleep(0.05)
-
+                    if self.__stop_event.is_set():
+                        break
+                    # Every measurement proves the sensor is alive, also one
+                    # with no return (open doorway, glass): the stamp moves on.
+                    # Only valid points change the ranges.
+                    with self.__lock:
+                        if quality > 0 and distance >= 30:
+                            idx = 359 - round(angle + self.__lidar_offset) % 360
+                            self.__ranges[idx] = distance
+                        self.__last_meas = rospy.Time.now()
             except Exception as e:
-                self.logerr(f"Unexpected scan-loop error: {e}")
-                rospy.sleep(0.05)
+                failures += 1
+                # First failure and then every 10th, so a missing sensor
+                # doesn't flood the log.
+                if failures == 1 or failures % 10 == 0:
+                    self.logerr(f"LIDAR not working ({e}); reconnecting "
+                                f"(attempt {failures}). Robot will not translate "
+                                f"unless the LIDAR is bypassed.")
+                self.__disconnect()
+                self.__stop_event.wait(RECONNECT_WAIT_S)
 
     def run(self):
-        """Main thread: publishes the latest scan_msg at a fixed rate."""
-        rate = rospy.Rate(100)
+        """Main thread: publish the buffer at 100 Hz, stamped with its newest point."""
+        rate = rospy.Rate(PUBLISH_HZ)
         while not rospy.is_shutdown():
-            self.__lidar_pub.publish(self.scan_msg)
-            self.publish_blocked()
+            with self.__lock:
+                stamp = self.__last_meas
+                ranges = self.__ranges.copy()
+            if stamp is not None:
+                self.scan_msg.header.stamp = stamp
+                self.scan_msg.ranges = ranges
+                self.__lidar_pub.publish(self.scan_msg)
+                self.publish_blocked(ranges)
             rate.sleep()
 
-    def publish_blocked(self):
+    def publish_blocked(self, ranges):
         # Reshape scans into (4, 90) to match safety_vec shape for elementwise comparison
-        scans_reshaped = self.scan_msg.ranges.reshape(4, 90)
-        distance_checks = (scans_reshaped < self.__safety_distance_vector)
-        distance_checks = distance_checks.reshape(-1)  # back to 360‐length
-
-        blocked_indices = np.where(distance_checks)[0]
+        distance_checks = (ranges.reshape(4, 90) < self.__safety_distance_vector).reshape(-1)
         blocked_array = Int16MultiArray()
-        blocked_array.data = blocked_indices.tolist()
+        blocked_array.data = np.where(distance_checks)[0].tolist()
         self.__blocked_pub.publish(blocked_array)
 
     def __on_shutdown(self):
@@ -94,17 +122,11 @@ class LIDARNode(AbstractNode):
         if self._scan_thread.is_alive():
             # join with timeout to avoid blocking shutdown indefinitely
             self._scan_thread.join(timeout=1.0)
+        self.logwarn("LIDARNode: stopping sensor and motor, disconnecting.")
+        self.__disconnect()
 
-        if self.lidar:
-            self.logwarn("LIDARNode: Stopping sensor.")
-            self.lidar.stop()
-            self.logwarn("LIDARNode: Stopping motor.")
-            self.lidar.stop_motor()
-            self.logwarn("LIDARNode: Disconnecting serial.")
-            self.lidar.disconnect()
 
 if __name__ == "__main__":
     rospy.init_node('lidar_node')
     lidar_handler = LIDARNode()
     lidar_handler.run()
-    rospy.spin()

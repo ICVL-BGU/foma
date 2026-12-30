@@ -121,8 +121,9 @@ class VideoWriterNode(AbstractNode):
         # Multi-threaded writing
         self.__frame_queue = None
         self.__writer_thread = None
-        self.__writer_running = False
+        self.__writer_running = None    # threading.Event of the current trial's writer thread
         self.__subscriber = None
+        self.__stop_thread = None       # finishing the previous trial's file
 
     def __create_subscriber(self):
         """Create subscriber for configured topic. Called on start_trial."""
@@ -135,19 +136,27 @@ class VideoWriterNode(AbstractNode):
         self.logerr(f"Unsupported message type for video: {self.__msg_type}")
         return None
     
-    def __writer_thread_loop(self):
-        """Background thread that writes frames to disk"""
-        while self.__writer_running:
+    def __writer_thread_loop(self, frames, writer, running):
+        """Background thread that writes one trial's frames to disk. Gets its
+        own queue and writer, so a new trial can never be touched by it."""
+        while running.is_set():
             try:
-                frame = self.__frame_queue.get(timeout=0.1)
-                if frame is not None and self.__video_writer is not None:
-                    self.__video_writer.write(frame)
+                frame = frames.get(timeout=0.1)
+                if frame is not None:
+                    writer.write(frame)
             except queue.Empty:
                 continue
             except Exception as e:
                 self.logerr(f"Error in writer thread: {e}")
 
     def __start_trial(self):
+        # The previous trial's file may still be finishing (stop runs in a
+        # thread): wait, so it is closed before a new one starts.
+        if self.__stop_thread is not None and self.__stop_thread.is_alive():
+            self.loginfo("Waiting for the previous video to finish...")
+            self.__stop_thread.join(timeout=60.0)
+            if self.__stop_thread.is_alive():
+                self.logwarn("Previous video still finishing; starting the new one anyway.")
         if not os.path.exists(self.__folder):
             self.logerr(f"Trial folder does not exist: {self.__folder}")
             return
@@ -172,8 +181,11 @@ class VideoWriterNode(AbstractNode):
         
         # Start writer thread
         self.__frame_queue = queue.Queue(maxsize=500)
-        self.__writer_running = True
-        self.__writer_thread = threading.Thread(target=self.__writer_thread_loop, daemon=True)
+        self.__writer_running = threading.Event()
+        self.__writer_running.set()
+        self.__writer_thread = threading.Thread(
+            target=self.__writer_thread_loop,
+            args=(self.__frame_queue, self.__video_writer, self.__writer_running), daemon=True)
         self.__writer_thread.start()
         self.loginfo("Started writer thread")
 
@@ -181,55 +193,63 @@ class VideoWriterNode(AbstractNode):
         if self.__subscriber is not None:
             self.loginfo(f"Subscribed to {self.__topic}")
 
+    def __detach_trial(self):
+        """Take the running trial's writer, queue and thread out of the node
+        (callbacks stop at once) and return them for __finish_trial."""
+        trial = dict(writer=self.__video_writer, frames=self.__frame_queue,
+                     thread=self.__writer_thread, running=self.__writer_running,
+                     folder=self.__folder, start=self.__start_time, stop=self.__stop_time)
+        self.__video_writer = None
+        self.__frame_queue = None
+        self.__writer_thread = None
+        self.__writer_running = None
+        self.__map_image = None
+        return trial
+
     def __stop_trial(self):
-        # Stop writer thread first
-        if self.__writer_running:
+        self.__finish_trial(self.__detach_trial())
+
+    def __finish_trial(self, trial):
+        """Close one trial's video. Uses only its own objects, so it is safe
+        while the next trial already records."""
+        writer, frames, thread = trial["writer"], trial["frames"], trial["thread"]
+        if trial["running"] is not None:
             self.loginfo("Stopping writer thread...")
-            self.__writer_running = False
-            if self.__writer_thread is not None:
-                self.__writer_thread.join(timeout=5.0)
-                if self.__writer_thread.is_alive():
+            trial["running"].clear()
+            if thread is not None:
+                thread.join(timeout=5.0)
+                if thread.is_alive():
                     self.logwarn("Writer thread did not stop cleanly")
                 else:
                     self.loginfo("Writer thread stopped")
-        
+
         # Flush any remaining frames
-        if self.__frame_queue is not None:
-            remaining = self.__frame_queue.qsize()
+        if frames is not None and writer is not None:
+            remaining = frames.qsize()
             if remaining > 0:
                 self.loginfo(f"Flushing {remaining} remaining frames...")
-                while not self.__frame_queue.empty():
-                    try:
-                        frame = self.__frame_queue.get_nowait()
-                        if frame is not None and self.__video_writer is not None:
-                            self.__video_writer.write(frame)
-                    except queue.Empty:
-                        break
-        
-        rospy.sleep(0.1)  # Ensure all frames are processed
-        self.loginfo("Releasing video writer.")
-        
-        if self.__video_writer is not None:
-            self.__video_writer.release()
-            self.__video_writer = None
+            while True:
+                try:
+                    frame = frames.get_nowait()
+                except queue.Empty:
+                    break
+                if frame is not None:
+                    writer.write(frame)
+
+        if writer is not None:
+            self.loginfo("Releasing video writer.")
+            writer.release()
             self.loginfo("Released video writer")
-        
-        self.__map_image = None
-        self.__frame_queue = None
-        
+
         # Run reframe worker if enabled
         if self.__enable_reframe_worker:
-            self.__run_reframe_worker()
+            self.__run_reframe_worker(trial["start"], trial["stop"], trial["folder"])
 
-    def __run_reframe_worker(self):
-        """Run the reframe worker script to process videos"""
-        if self.__start_time is None or self.__stop_time is None:
+    def __run_reframe_worker(self, start_t, stop_t, folder):
+        """Run the reframe worker script on one finished trial's folder."""
+        if start_t is None or stop_t is None:
             self.logwarn("Cannot run reframe worker: missing time information")
             return
-        
-        start_t = self.__start_time
-        stop_t = self.__stop_time
-        folder = self.__folder
         
         # Path to worker script
         worker_path = os.path.join(os.path.dirname(__file__), self.__reframe_worker_script)
@@ -271,6 +291,15 @@ class VideoWriterNode(AbstractNode):
 
     def __set_write(self, write: WriteRequest):
         if write.msg == "start":
+            if self.__write:
+                # GUI restarted mid-trial or a double start: close the old video first.
+                self.logwarn("Start while writing: finishing the previous video first.")
+                self.__write = False
+                if self.__subscriber is not None:
+                    self.__subscriber.unregister()
+                    self.__subscriber = None
+                self.__stop_time = write.stamp
+                self.__stop_trial()
             self.__start_time = write.stamp
             self.__folder = write.folder
             self.__start_trial()
@@ -285,16 +314,19 @@ class VideoWriterNode(AbstractNode):
                 self.__subscriber.unregister()
                 self.__subscriber = None
                 self.loginfo(f"Unsubscribed from {self.__topic}")
-            # Stop trial in separate thread to avoid blocking GUI
-            stop_thread = threading.Thread(target=self.__stop_trial, daemon=True)
-            stop_thread.start()
+            # Finish in a separate thread to avoid blocking the GUI; it gets
+            # this trial's objects only, so the next Start is safe.
+            trial = self.__detach_trial()
+            self.__stop_thread = threading.Thread(target=self.__finish_trial, args=(trial,), daemon=True)
+            self.__stop_thread.start()
             self.loginfo("Stopping video writing (non-blocking)")
 
         return WriteResponse(success=True)
 
     def __image_callback(self, img_msg: Image):
         """Write Image message to video"""
-        if not self.__write or self.__video_writer is None or self.__frame_queue is None:
+        frames = self.__frame_queue     # read once: stop may clear it meanwhile
+        if not self.__write or self.__video_writer is None or frames is None:
             return
         
         # Convert and queue frame (fast operation)
@@ -302,13 +334,14 @@ class VideoWriterNode(AbstractNode):
         img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
         
         try:
-            self.__frame_queue.put(img, block=True, timeout=0.5)
+            frames.put(img, block=True, timeout=0.5)
         except queue.Full:
             self.logwarn("Frame queue full, dropping frame!")
 
     def __compressed_image_callback(self, img_msg: CompressedImage):
         """Write CompressedImage message to video"""
-        if not self.__write or self.__video_writer is None or self.__frame_queue is None:
+        frames = self.__frame_queue     # read once: stop may clear it meanwhile
+        if not self.__write or self.__video_writer is None or frames is None:
             return
 
         # fish_camera/image is published RGB-ordered (the GUI shows its raw
@@ -318,15 +351,17 @@ class VideoWriterNode(AbstractNode):
         img = jpeg.decode(img_msg.data)[:, :, ::-1].copy()
 
         try:
-            self.__frame_queue.put(img, block=True, timeout=0.5)
+            frames.put(img, block=True, timeout=0.5)
         except queue.Full:
             self.logwarn("Frame queue full, dropping frame!")
 
     def __foma_location_callback(self, location: FomaLocation):
         """Write FOMA location as trajectory map to video"""
-        if not self.__write or self.__video_writer is None or self.__frame_queue is None:
+        frames = self.__frame_queue     # read once: stop may clear it meanwhile
+        if not self.__write or self.__video_writer is None or frames is None:
             return
-        if self.__map_image is None:
+        map_image = self.__map_image
+        if map_image is None:
             self.logwarn("No map image initialized")
             return
         
@@ -341,15 +376,15 @@ class VideoWriterNode(AbstractNode):
         y = int(np.clip(foma_world_location.y, 0, self.__frame_shape[1] - 1))
         
         # Draw on the persistent map
-        cv2.circle(self.__map_image, (x, y), 5, (0, 255, 0), -1)
+        cv2.circle(map_image, (x, y), 5, (0, 255, 0), -1)
         
         # Create frame for video
-        frame = cv2.cvtColor(self.__map_image, cv2.COLOR_RGB2BGR)
+        frame = cv2.cvtColor(map_image, cv2.COLOR_RGB2BGR)
         cv2.circle(frame, (x, y), 5, (0, 0, 255), -1)
         
         # Queue frame for writing
         try:
-            self.__frame_queue.put(frame, block=False)
+            frames.put(frame, block=False)
         except queue.Full:
             self.logwarn("Frame queue full, dropping trajectory frame!")
 
@@ -358,6 +393,8 @@ class VideoWriterNode(AbstractNode):
         if self.__subscriber is not None:
             self.__subscriber.unregister()
             self.__subscriber = None
+        if self.__stop_thread is not None and self.__stop_thread.is_alive():
+            self.__stop_thread.join(timeout=10.0)
         self.__stop_trial()
 
 if __name__ == "__main__":

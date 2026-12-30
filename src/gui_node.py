@@ -33,6 +33,8 @@ from PyQt5.QtWidgets import (
     QGroupBox,
     QRadioButton,
     QInputDialog,
+    QPlainTextEdit,
+    QHBoxLayout,
     )
 
 # ROS imports
@@ -46,9 +48,10 @@ from std_srvs.srv import SetBool
 
 
 # Custom ROS messages
-from foma.srv import Check, Write, Float, String
+from foma.srv import Check, Write, Float, String, GoTo
 from foma.msg import FomaLocation, TrialEvent
 from etc import jpeg
+from etc import room_mapping
 from etc.gl_image_widget import GLImageWidget
 
 class MainWindow(QMainWindow):
@@ -60,6 +63,17 @@ class MainWindow(QMainWindow):
     # frame at the display rate; older frames are discarded by construction.
     services_updated = pyqtSignal(dict)
     go_home_state_signal = pyqtSignal(bool)
+    heading_hold_signal = pyqtSignal(bool)
+    rotate_state_signal = pyqtSignal(bool)
+    rotate_result_signal = pyqtSignal(str)
+    heading_hold_auto_signal = pyqtSignal(bool)
+    go_home_result_signal = pyqtSignal(str)
+
+    # Dead-man: an un-refreshed jog intent expires after this.
+    JOG_HOLD_S = 0.5
+    # Ceiling on one continuous jog, for the case where a key release is lost
+    # while the dialog keeps focus and the held-set never empties.
+    JOG_MAX_S = 15.0
 
     def __init__(self):
         super(MainWindow, self).__init__()
@@ -80,6 +94,19 @@ class MainWindow(QMainWindow):
     def __init_signals(self):
         self.services_updated.connect(self.__update_services)
         self.go_home_state_signal.connect(self.__update_go_home_state)
+        self.heading_hold_signal.connect(self.__update_heading_hold)
+        self.rotate_state_signal.connect(self.__update_rotate_state)
+        self.rotate_result_signal.connect(self.__update_rotate_result)
+        self.heading_hold_auto_signal.connect(self.__update_heading_hold_auto)
+        self.go_home_result_signal.connect(self.__update_go_home_result)
+        # Latched state topics are subscribed only now: a latched message
+        # that arrives before its signal is connected would be lost.
+        rospy.Subscriber('motor_control/heading_hold_enabled', Bool,
+                         lambda m: self.heading_hold_signal.emit(m.data), queue_size=1)
+        rospy.Subscriber('motor_control/heading_hold_auto', Bool,
+                         lambda m: self.heading_hold_auto_signal.emit(m.data), queue_size=1)
+        rospy.Subscriber('go_home/result', StringMsg,
+                         lambda m: self.go_home_result_signal.emit(str(m.data)), queue_size=5)
 
         # Latest-frame refs; written by ROS subscriber threads, read by the
         # display timer on the GUI thread. ndarray ref assignment is atomic
@@ -108,10 +135,32 @@ class MainWindow(QMainWindow):
         self.__room_camera_frame_shape = tuple(rospy.get_param('/ROOM_CAMERA_FRAME_SHAPE'))
         self.__room_floor_map_shape    = tuple(rospy.get_param('/ROOM_FLOOR_MAP_SHAPE'))
         self.__room_map_frame_shape    = tuple(rospy.get_param('/ROOM_MAP_FRAME_SHAPE'))
+        self.__room_camera_native_shape = tuple(rospy.get_param('/ROOM_CAMERA_NATIVE_SHAPE'))
+
+        # Go To: same limits as go_home_node, to preview the clamped target.
+        floor = self.__room_floor_map_shape
+        self.__goto_bounds = room_mapping.target_bounds(
+            rospy.get_param('/GOTO_ROOM_BOUNDS_MM', [0, floor[1], 0, floor[0]]), floor,
+            float(rospy.get_param('/GOTO_ROBOT_SIZE_M', 1.0)),
+            float(rospy.get_param('/GOTO_WALL_MARGIN_M', 0.2)))
+        self.__goto_targets = dict(rospy.get_param('/GOTO_TARGETS', {}))
+        # LIDAR-tag mapper: the robot's dot ends on the clicked pixel.
+        self.__goto_mapper = None
+        mapper_path = rospy.get_param('~mapper_path', None)
+        if mapper_path:
+            try:
+                self.__goto_mapper = room_mapping.load_mappers(mapper_path)['lidar']
+            except Exception as e:
+                rospy.logwarn(f"Go To: could not load {mapper_path}: {e}")
+        self.__goto_area_px = self.__goto_area_polygon()
+        self.__goto_target_px = None    # target marker
 
         # Images and locations
         self.__foma_img_location = None
         self.__foma_world_location = None
+        # localization holds the last position while it misses the robot.
+        self.__foma_world_raw = None
+        self.__foma_seen_t = 0.0
         self.__room_image = None
         self.__room_map = np.ones((self.__room_map_frame_shape[1], self.__room_map_frame_shape[0], 3), dtype=np.uint8) * 255
         self.__fish_state = None
@@ -135,13 +184,36 @@ class MainWindow(QMainWindow):
         self.__bypass_lidar = None
         self.__go_home_enable = None
         self.__go_home_active = False
+        self.__go_to = None
+        # A Go To in a trial takes the drive from the fish until it ends.
+        self.__goto_in_trial = False
+        self.__control_mode = None
+        self.__heading_hold = None
+        # Until motor_control reports: off and waiting for the room.
+        self.__heading_hold_auto = bool(rospy.get_param(
+            '/motor_control_node/heading_hold/auto_until_room', True))
+        self.__heading_hold_on = False if self.__heading_hold_auto else bool(
+            rospy.get_param('/motor_control_node/heading_hold/enabled', True))
+
+        self.__rotate_quarter_turns = None
+        self.__rotate_active = False
         self.__motor_set_speed = None
         self.__motor_set_mode = None
+
+        # Manual jog state: velocity only flows while an intent is verifiably
+        # held (see __jog_alive).
+        self.__keys_held = set()
+        self.__jog_buttons_down = 0
+        self.__velocity_deadline = 0.0
+        self.__velocity_started = None
+        self.__velocity_zero_bursts = 0
 
         # Trial Control
         self.__ongoing_trial = False
         self.__session_folder = None
         self.__current_trial = 0
+        self.__trial_folder = None
+        self.__last_trial_duration = ""
 
         # Trial timer
         self.__trial_cap_default = 600  # default trial cap = 10 minutes
@@ -185,7 +257,11 @@ class MainWindow(QMainWindow):
         self.__BL_layout.addWidget(self.__show_fish_direction_cb, 0, 3, 1, 1, alignment=Qt.AlignCenter)
         self.__BL_layout.addWidget(self.__show_foma_direction_cb, 1, 3, 1, 1, alignment=Qt.AlignCenter)
         self.__BL_layout.addWidget(self.__room_display_group, 0, 4, 2, 1, alignment=Qt.AlignCenter)
-        
+        self.__BL_layout.addWidget(self.__rotate_container, 0, 5, alignment=Qt.AlignCenter)
+        self.__BL_layout.addWidget(self.__rotate_button, 1, 5, alignment=Qt.AlignCenter)
+        self.__BL_layout.addWidget(self.__go_door_button, 0, 6, alignment=Qt.AlignCenter)
+        self.__BL_layout.addWidget(self.__heading_hold_button, 1, 6, alignment=Qt.AlignCenter)
+
         self.__BL_widget = QFrame()
         self.__BL_widget.setFrameStyle(QFrame.Shape.Box | QFrame.Shadow.Raised)
         self.__BL_widget.setLineWidth(2)
@@ -217,6 +293,7 @@ class MainWindow(QMainWindow):
         self.__BR_layout.addWidget(self.__pause_button, 0, 1, alignment=Qt.AlignCenter)
         self.__BR_layout.addWidget(self.__reset_button, 1, 0, alignment=Qt.AlignCenter)
         self.__BR_layout.addWidget(self.__close_button, 1, 1, alignment=Qt.AlignCenter)
+        self.__BR_layout.addWidget(self.__notes_button, 2, 0, 1, 2, alignment=Qt.AlignCenter)
 
         self.__BR_widget = QFrame()
         self.__BR_widget.setFrameStyle(QFrame.Shape.Box | QFrame.Shadow.Raised)
@@ -297,11 +374,56 @@ class MainWindow(QMainWindow):
         self.__go_home_button.clicked.connect(self.__start_go_home)
         self.__go_home_button.setDisabled(True)
 
+        # Go to Door button. A click on the room image picks any target.
+        self.__go_door_button = QPushButton()
+        self.__go_door_button.setText("Go to Door")
+        self.__go_door_button.setMaximumHeight(50)
+        self.__go_door_button.setToolTip(
+            "Drive to the saved door point. Click the room image for any point.")
+        self.__go_door_button.clicked.connect(self.__on_go_door_click)
+        self.__go_door_button.setDisabled(True)
+
+        # Heading hold toggle (keep square while driving). On by default.
+        self.__heading_hold_button = QPushButton()
+        self.__heading_hold_button.setMaximumHeight(50)
+        self.__heading_hold_button.setToolTip(
+            "Keep the robot square to the walls while it drives")
+        self.__heading_hold_button.clicked.connect(self.__on_heading_hold_click)
+        self.__heading_hold_button.setDisabled(True)
+        self.__show_heading_hold()
+
         self.__feed_loading_button = QPushButton()
         self.__feed_loading_button.setText("Load Feeder")
         self.__feed_loading_button.setMaximumHeight(50)
         self.__feed_loading_button.clicked.connect(self.__init_feeding_load_window)
         self.__feed_loading_button.setDisabled(True)
+
+        # In-place rotation. Label and field share a cell to keep two rows.
+        self.__rotate_input = QLineEdit()
+        self.__rotate_input.setPlaceholderText("e.g. 2 = 180")
+        self.__rotate_input.setAlignment(Qt.AlignHCenter)
+        self.__rotate_input.setValidator(QDoubleValidator(-8.0, 8.0, 2))
+        self.__rotate_input.setMaximumWidth(120)
+        self.__rotate_input.setToolTip(
+            "Quarter turns. 1 = 90°, 2 = 180°. Negative = clockwise.")
+        self.__rotate_input.returnPressed.connect(self.__on_rotate_click)
+        self.__rotate_input.setDisabled(True)
+
+        self.__rotate_label = QLabel("Quarter turns (− = CW)")
+        self.__rotate_label.setAlignment(Qt.AlignHCenter)
+
+        self.__rotate_container = QWidget()
+        _rotate_box = QVBoxLayout()
+        _rotate_box.setContentsMargins(0, 0, 0, 0)
+        _rotate_box.addWidget(self.__rotate_label)
+        _rotate_box.addWidget(self.__rotate_input)
+        self.__rotate_container.setLayout(_rotate_box)
+
+        self.__rotate_button = QPushButton()
+        self.__rotate_button.setText("Rotate")
+        self.__rotate_button.setMaximumHeight(50)
+        self.__rotate_button.clicked.connect(self.__on_rotate_click)
+        self.__rotate_button.setDisabled(True)
 
         # Fish image init — OpenGL surface; Qt does GPU blit + scale on repaint.
         self.__left_image_frame = GLImageWidget()
@@ -316,6 +438,7 @@ class MainWindow(QMainWindow):
 
         # Room image init — OpenGL surface; Qt does GPU blit + scale on repaint.
         self.__top_right_image = GLImageWidget()
+        self.__top_right_image.clicked.connect(self.__on_room_image_click)
         
         # Room image label init
         self.__room_image_label = QLabel("Room Camera")
@@ -423,6 +546,13 @@ class MainWindow(QMainWindow):
         self.__close_button.setMaximumHeight(50)
         self.__close_button.clicked.connect(self.__on_close_click)
 
+        # Notes for the running trial, or the last one between trials
+        self.__notes_button = QPushButton()
+        self.__notes_button.setText("Trial Notes")
+        self.__notes_button.setDisabled(True)
+        self.__notes_button.setMaximumHeight(50)
+        self.__notes_button.clicked.connect(self.__open_trial_notes)
+
     def __init_subscriptions_and_services(self):
         rospy.Subscriber('fish_camera/image', CompressedImage, self.__update_fish_image, queue_size=1, tcp_nodelay=True)
         rospy.Subscriber('fish_detection/state', TwistStamped, self.__update_fish_state, queue_size=1, tcp_nodelay=True)
@@ -431,12 +561,17 @@ class MainWindow(QMainWindow):
         rospy.Subscriber('lidar/blocked', Int16MultiArray, self.__update_blocked_directions, queue_size=1, tcp_nodelay=True)
         rospy.Subscriber('motor_control/speed', TwistStamped, self.__update_foma_speed, queue_size=1, tcp_nodelay=True)
         rospy.Subscriber('go_home/enabled', Bool, self.__on_go_home_state, queue_size=1, tcp_nodelay=True)
+        rospy.Subscriber('rotate/active', Bool, self.__on_rotate_state, queue_size=1, tcp_nodelay=True)
+        rospy.Subscriber('rotate/result', StringMsg, self.__on_rotate_result, queue_size=1, tcp_nodelay=True)
         rospy.Subscriber('fish_feeder/feed_inc', TriggerResponse, self.__update_feeder_status, queue_size=1, tcp_nodelay=True)
         rospy.Subscriber('fish_feeder/feed_dec', TriggerResponse, self.__update_feeder_reverse, queue_size=1, tcp_nodelay=True)
         self.__motor_control_twist = rospy.Publisher('motor_control/twist', Twist, queue_size=1, tcp_nodelay=True)
         self.__motor_control_dir = rospy.Publisher('motor_control/angle', Float32, queue_size=1, tcp_nodelay=True)
         self.__motor_control_vector = rospy.Publisher('motor_control/vector', Vector3, queue_size=1, tcp_nodelay=True)
         self.__control_mode_pub = rospy.Publisher("control/mode", StringMsg, queue_size=1)
+        # Who drives (trial, joystick, ...): the controller announces itself here.
+        rospy.Subscriber("control/mode", StringMsg,
+                         lambda m: setattr(self, '_MainWindow__control_mode', m.data))
         self.__event_pub = rospy.Publisher('trial_events', TrialEvent, queue_size=100)
         
         # Writer services - one for each writer node
@@ -453,6 +588,8 @@ class MainWindow(QMainWindow):
         
     def __init_manual_control_window(self):
         self.__motor_set_mode("manual")
+        # Take control from the joystick too, or both drive at once.
+        self.__control_mode_pub.publish(StringMsg("manual"))
         self.__motor_set_speed(1.0)
         self.__bypass_lidar(False)
         
@@ -463,8 +600,13 @@ class MainWindow(QMainWindow):
         if self.__go_home_enable is not None:
             self.__go_home_enable(False)
 
-        # Log manual control start
-        self.__log_event("manual_control", "Manual control window opened")
+        # ... and any rotation in progress, for the same reason.
+        if self.__rotate_quarter_turns is not None:
+            try:
+                self.__rotate_quarter_turns(0.0)
+            except Exception as e:
+                self.logwarn(f"Failed to stop Rotate: {e}")
+
 
         self.__manual_control_window = QDialog(self)
         self.__manual_control_window.setWindowTitle("Manual Robot Control")
@@ -474,9 +616,15 @@ class MainWindow(QMainWindow):
         def on_close(event):
             if self.__ongoing_trial:
                 self.__motor_set_mode("trial")
+                self.__control_mode_pub.publish(StringMsg("trial"))
             else:
                 self.__motor_set_mode("idle")
-            self.__motor_control_twist.publish(Twist())
+            # Zero before stopping the timer, or a non-zero command is stranded.
+            self.__keys_held.clear()
+            self.__jog_buttons_down = 0
+            self.__update_velocity(False)
+            for _ in range(3):
+                self.__motor_control_twist.publish(Twist())
             self.__motor_set_speed(1.0)
             self.__bypass_lidar(False)
             self.__velocity_timer.stop()
@@ -489,32 +637,40 @@ class MainWindow(QMainWindow):
 
             event.accept()
 
+        # Map numpad keys and +/-
+        key_to_angle = {
+            Qt.Key_8: 0,
+            Qt.Key_2: 180,
+            Qt.Key_4: 90,
+            Qt.Key_6: 270,
+            Qt.Key_7: 45,
+            Qt.Key_9: 315,
+            Qt.Key_1: 135,
+            Qt.Key_3: 225,
+            Qt.Key_Plus: -2,  # ccw
+            Qt.Key_Minus: -1  # cw
+        }
+
         def on_key_press(event):
+            # X11 sends a release/press pair per auto-repeat tick; ignoring
+            # them makes the held-set the sole source of truth.
+            if event.isAutoRepeat():
+                event.accept()
+                return
 
             key = event.key()
-            # Map numpad keys and +/-
-            key_to_angle = {
-                Qt.Key_8: 0,
-                Qt.Key_2: 180,
-                Qt.Key_4: 90,
-                Qt.Key_6: 270,
-                Qt.Key_7: 45,
-                Qt.Key_9: 315,
-                Qt.Key_1: 135,
-                Qt.Key_3: 225,
-                Qt.Key_Plus: -2,  # ccw
-                Qt.Key_Minus: -1  # cw
-            }
-            if key in key_to_angle:
-                if event.type() == QEvent.KeyPress:
-                    angle = key_to_angle[key]
-                    self.__update_velocity(True, angle)
-                    event.accept()
-                elif event.type() == QEvent.KeyRelease:
-                    self.__update_velocity(False)
-                    event.accept()
-            else:
+            if key not in key_to_angle:
                 event.ignore()
+                return
+
+            if event.type() == QEvent.KeyPress:
+                self.__keys_held.add(key)
+                self.__update_velocity(True, key_to_angle[key])
+            elif event.type() == QEvent.KeyRelease:
+                self.__keys_held.discard(key)
+                if not self.__keys_held and self.__jog_buttons_down == 0:
+                    self.__update_velocity(False)
+            event.accept()
 
         self.__manual_control_window.closeEvent = on_close
         self.__manual_control_window.keyPressEvent = on_key_press
@@ -566,27 +722,33 @@ class MainWindow(QMainWindow):
         control_layout.addWidget(speed_control_textbox, 4, 2)
         control_layout.addWidget(speed_control_button, 4, 3)
 
-        forward_button.pressed.connect(lambda: self.__update_velocity(True,0))
-        forward_button.released.connect(lambda: self.__update_velocity(False))
-        backward_button.pressed.connect(lambda: self.__update_velocity(True, 180))
-        backward_button.released.connect(lambda: self.__update_velocity(False))
-        left_button.pressed.connect(lambda: self.__update_velocity(True, 90))
-        left_button.released.connect(lambda: self.__update_velocity(False))
-        right_button.pressed.connect(lambda: self.__update_velocity(True, 270))
-        right_button.released.connect(lambda: self.__update_velocity(False))
-        forward_left_button.pressed.connect(lambda: self.__update_velocity(True, 45))
-        forward_left_button.released.connect(lambda: self.__update_velocity(False))
-        forward_right_button.pressed.connect(lambda: self.__update_velocity(True, 315))
-        forward_right_button.released.connect(lambda: self.__update_velocity(False))
-        backward_left_button.pressed.connect(lambda: self.__update_velocity(True, 135))
-        backward_left_button.released.connect(lambda: self.__update_velocity(False))
-        backward_right_button.pressed.connect(lambda: self.__update_velocity(True, 225))
-        backward_right_button.released.connect(lambda: self.__update_velocity(False))
-        cw_button.pressed.connect(lambda: self.__update_velocity(True, -1))
-        cw_button.released.connect(lambda: self.__update_velocity(False))
-        ccw_button.pressed.connect(lambda: self.__update_velocity(True, -2))
-        ccw_button.released.connect(lambda: self.__update_velocity(False))
+        def jog_press(direction):
+            self.__jog_buttons_down += 1
+            self.__update_velocity(True, direction)
+
+        def jog_release():
+            self.__jog_buttons_down = max(0, self.__jog_buttons_down - 1)
+            if self.__jog_buttons_down == 0 and not self.__keys_held:
+                self.__update_velocity(False)
+
+        for _button, _direction in (
+                (forward_button, 0), (backward_button, 180),
+                (left_button, 90), (right_button, 270),
+                (forward_left_button, 45), (forward_right_button, 315),
+                (backward_left_button, 135), (backward_right_button, 225),
+                (cw_button, -1), (ccw_button, -2)):
+            _button.pressed.connect(
+                lambda d=_direction: jog_press(d))
+            _button.released.connect(jog_release)
+            # Focus here would cost the dialog the releases that stop the robot.
+            _button.setFocusPolicy(Qt.NoFocus)
         speed_control_button.clicked.connect(set_speed)
+        speed_control_button.setFocusPolicy(Qt.NoFocus)
+
+        # The speed box used to swallow numpad keys once clicked.
+        speed_control_textbox.setFocusPolicy(Qt.ClickFocus)
+        self.__manual_control_window.setFocusPolicy(Qt.StrongFocus)
+        self.__manual_control_window.setFocus()
 
         bypass_lidar_checkbox.stateChanged.connect(lambda state: self.__bypass_lidar(state == Qt.Checked))
         
@@ -628,6 +790,86 @@ class MainWindow(QMainWindow):
     def __update_go_home_state(self, active: bool):
         self.__go_home_active = active
         self.__go_home_button.setText("Stop Go Home" if active else "Go Home")
+        self.__go_door_button.setText("Stop" if active else "Go to Door")
+        if not active:
+            self.__goto_target_px = None
+            self.__return_drive_to_fish()
+
+    # -- Rotation. ROS callbacks hop to the GUI thread via pyqtSignal.
+
+    def __on_rotate_state(self, msg: Bool):
+        self.rotate_state_signal.emit(bool(msg.data))
+
+    def __update_rotate_state(self, active: bool):
+        self.__rotate_active = active
+        self.__rotate_button.setText("Stop" if active else "Rotate")
+        self.__rotate_input.setDisabled(
+            active or self.__rotate_quarter_turns is None)
+
+    def __on_rotate_result(self, msg: StringMsg):
+        self.rotate_result_signal.emit(str(msg.data))
+
+    def __update_rotate_result(self, text: str):
+        # foma/Float's response has no message field, hence rotate/result.
+        if text in ("", "idle"):
+            return
+        self.__rotate_button.setToolTip(text)
+        self.__log_event("rotate_result", text)
+        if text.startswith("success"):
+            self.loginfo(f"Rotate: {text}")
+        else:
+            self.logwarn(f"Rotate: {text}")
+
+    def __on_rotate_click(self):
+        """Start a turn, or stop the one in progress."""
+        if self.__rotate_quarter_turns is None:
+            self.logwarn("Rotate service not available")
+            return
+
+        if self.__rotate_active:
+            try:
+                self.__rotate_quarter_turns(0.0)      # 0 = cancel
+                self.__log_event("rotate", "Rotation cancelled by operator")
+            except Exception as e:
+                self.logwarn(f"Failed to stop Rotate: {e}")
+            return
+
+        text = self.__rotate_input.text().strip()
+        try:
+            quarter_turns = float(text)
+        except ValueError:
+            self.logwarn("Enter a signed number of quarter turns (1 = 90°)")
+            return
+        if not math.isfinite(quarter_turns) or quarter_turns == 0.0:
+            self.logwarn("Quarter turns must be a non-zero number")
+            return
+
+        # Take the robot cleanly first, exactly as __start_go_home does.
+        if self.__manual_control_window is not None:
+            self.__motor_control_twist.publish(Twist())
+            if getattr(self, '_MainWindow__velocity_timer', None) is not None:
+                self.__velocity_timer.stop()
+            self.__manual_control_window.close()
+        if self.__go_home_active and self.__go_home_enable is not None:
+            try:
+                self.__go_home_enable(False)
+            except Exception as e:
+                self.logwarn(f"Failed to stop GoHome: {e}")
+
+        try:
+            if self.__motor_set_speed is not None:
+                self.__motor_set_speed(1.0)
+            accepted = self.__rotate_quarter_turns(quarter_turns)
+            if accepted is not None and not accepted.result:
+                # The node explains why on rotate/result.
+                self.logwarn("Rotate request refused")
+                return
+            self.__log_event(
+                "rotate",
+                f"Requested {quarter_turns:+g} quarter turns "
+                f"({quarter_turns * 90:+.1f}°)")
+        except Exception as e:
+            self.logwarn(f"Failed to start Rotate: {e}")
 
     def __start_go_home(self):
         """Toggle go home — starts if idle, stops if already running."""
@@ -651,6 +893,175 @@ class MainWindow(QMainWindow):
                 self.__go_home_enable(True)
             except Exception as e:
                 self.logwarn(f"Failed to start GoHome: {e}")
+
+    def __update_heading_hold(self, on: bool):
+        """The state motor_control reports (also after it restarts)."""
+        self.__heading_hold_on = on
+        self.__show_heading_hold()
+
+    def __update_heading_hold_auto(self, waiting: bool):
+        self.__heading_hold_auto = waiting
+        self.__show_heading_hold()
+
+    def __show_heading_hold(self):
+        if self.__heading_hold_auto and not self.__heading_hold_on:
+            text = "Straighten: AUTO (waiting for room)"
+        else:
+            text = "Straighten: ON" if self.__heading_hold_on else "Straighten: OFF"
+        self.__heading_hold_button.setText(text)
+
+    def __update_go_home_result(self, text: str):
+        """How a Go To / Go Home ended. A failure is shown, not only logged."""
+        parts = text.split(' ', 2)
+        status = parts[1] if len(parts) > 1 else ''
+        if status in ('success', 'cancelled'):
+            self.statusBar().showMessage(text, 5000)
+            return
+        hints = {
+            'probe_failed': "the room camera did not see the robot (room lights on?). Try again.",
+            'no_location': "the room camera lost the robot. Try again.",
+            'no_scan': "no LIDAR scan.",
+            'stuck': "the robot could not get closer (wall or obstacle).",
+            'timeout': "took too long.",
+        }
+        msg = f"{text}: {hints.get(status, 'did not finish.')}"
+        self.logwarn(msg)
+        self.statusBar().showMessage("Go To / Go Home failed - " + msg, 15000)
+        self.__log_event("go_home_result", text)
+
+    def __on_heading_hold_click(self):
+        if self.__heading_hold is None:
+            self.logwarn("Heading hold service not available")
+            return
+        want = not self.__heading_hold_on
+        try:
+            self.__heading_hold(want)
+        except Exception as e:
+            self.logwarn(f"Failed to switch the heading hold: {e}")
+            return
+        self.__log_event("heading_hold", "on" if want else "off")
+
+    # -- Go To: a saved point or a click on the room image, confirmed first.
+
+    def __world_to_frame_px(self, x, y):
+        """Normalised floor point -> room frame pixel (int x, y)."""
+        native = self.__room_camera_native_shape
+        frame = self.__room_camera_frame_shape
+        u, v = room_mapping.unmap_point(self.__goto_mapper,
+                                        x * self.__room_floor_map_shape[1],
+                                        y * self.__room_floor_map_shape[0])
+        return (int(round(u * frame[1] / native[1])),
+                int(round(v * frame[0] / native[0])))
+
+    def __goto_area_polygon(self):
+        """Allowed area outline in room frame pixels (sampled: the fisheye
+        bends straight lines)."""
+        if self.__goto_mapper is None:
+            return None
+        x0, x1, y0, y1 = self.__goto_bounds
+        ts = np.linspace(0.0, 1.0, 20)
+        edge = ([(x0 + (x1 - x0) * t, y0) for t in ts]
+                + [(x1, y0 + (y1 - y0) * t) for t in ts]
+                + [(x1 - (x1 - x0) * t, y1) for t in ts]
+                + [(x0, y1 - (y1 - y0) * t) for t in ts])
+        pts = [self.__world_to_frame_px(x, y) for x, y in edge]
+        return np.array(pts, dtype=np.int32).reshape(-1, 1, 2)
+
+    def __on_room_image_click(self, u, v):
+        if not self.__room_camera_display_rb.isChecked():
+            return                      # the map view has no camera geometry
+        if self.__go_to is None or self.__goto_mapper is None:
+            self.logwarn("Go To not available (service or mapper missing)")
+            return
+        if self.__go_home_active:
+            self.logwarn("Go To: stop the running Go Home / Go To first")
+            return
+        native = self.__room_camera_native_shape
+        px, py = u * native[1], v * native[0]
+        x_mm, y_mm = room_mapping.map_point(self.__goto_mapper, px, py)
+        # Off the floor (past the lens horizon) the mapping does not invert.
+        bx, by = room_mapping.unmap_point(self.__goto_mapper, x_mm, y_mm)
+        if math.hypot(bx - px, by - py) > 2.0:
+            self.logwarn("Go To: that point is not on the floor")
+            return
+        self.__start_go_to(x_mm / self.__room_floor_map_shape[1],
+                           y_mm / self.__room_floor_map_shape[0])
+
+    def __on_go_door_click(self):
+        """Toggle: drive to the saved door point, or stop the running routine."""
+        if self.__go_home_active:
+            self.__start_go_home()      # running -> this stops it
+            return
+        if 'door' not in self.__goto_targets:
+            self.logwarn("Go To: no 'door' in GOTO_TARGETS")
+            return
+        x, y = (float(c) for c in self.__goto_targets['door'])
+        self.__start_go_to(x, y, name='door')
+
+    def __start_go_to(self, x, y, name=''):
+        """Show the clamped target on the room image, ask, then drive."""
+        if self.__go_to is None:
+            self.logwarn("Go To service not available")
+            return
+        cx, cy, moved = room_mapping.clamp_target(x, y, self.__goto_bounds)
+        if self.__goto_mapper is not None:
+            self.__goto_target_px = self.__world_to_frame_px(cx, cy)
+        floor = self.__room_floor_map_shape
+        where = f"({cx * floor[1] / 1000:.2f}, {cy * floor[0] / 1000:.2f}) m"
+        text = f"Drive to the {name} at {where}?" if name else f"Drive to {where}?"
+        if moved:
+            text += "\n\nMoved inside the allowed area, away from the walls."
+        in_trial = self.__ongoing_trial
+        if in_trial:
+            text += ("\n\nA trial is running: the fish stops driving the robot "
+                     "until Go To ends, then gets it back.")
+        answer = QMessageBox.question(self, "Go To", text,
+                                      QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            self.__goto_target_px = None
+            return
+
+        # Take the robot cleanly first, exactly as __start_go_home does.
+        if self.__manual_control_window is not None:
+            self.__motor_control_twist.publish(Twist())
+            if getattr(self, '_MainWindow__velocity_timer', None) is not None:
+                self.__velocity_timer.stop()
+            self.__manual_control_window.close()
+        if in_trial and self.__motor_set_mode is None:
+            # Otherwise the fish would fight Go To for the wheels.
+            self.logwarn("Go To refused: cannot take the drive from the fish "
+                         "(motor_control/set_mode unavailable)")
+            self.__goto_target_px = None
+            return
+        try:
+            if in_trial:
+                # motor_control ignores the fish outside "trial" mode.
+                self.__motor_set_mode("go_to")
+                self.__goto_in_trial = True
+            if self.__motor_set_speed is not None:
+                self.__motor_set_speed(1.0)
+            resp = self.__go_to(x, y, name)
+            if not resp.success:
+                self.logwarn(f"Go To refused: {resp.message}")
+                self.__goto_target_px = None
+                self.__return_drive_to_fish()
+                return
+            self.__log_event("go_to", f"{name or 'point'} {where}"
+                             + (" (in trial, fish paused)" if in_trial else ""))
+        except Exception as e:
+            self.logwarn(f"Failed to start Go To: {e}")
+            self.__goto_target_px = None
+            self.__return_drive_to_fish()
+
+    def __return_drive_to_fish(self):
+        """After a Go To in a trial, give the fish the drive back, unless the
+        trial was paused or reset, or the controller took over meanwhile."""
+        if not self.__goto_in_trial:
+            return
+        self.__goto_in_trial = False
+        if self.__ongoing_trial and self.__control_mode != "joystick":
+            self.__motor_set_mode("trial")
+            self.__log_event("go_to_end", "fish drives again")
 
     def __init_feeding_load_window(self):
         rospy.wait_for_service('fish_feeder/feed')
@@ -739,16 +1150,25 @@ class MainWindow(QMainWindow):
                 ('__motor_set_mode',         'motor_control/set_mode',  String),
                 ('__bypass_lidar',            'motor_control/bypass_lidar', SetBool),
                 ('__go_home_enable', 'go_home/enable', SetBool),
+                ('__go_to', 'go_home/go_to', GoTo),
+                ('__heading_hold', 'motor_control/heading_hold', SetBool),
+                ('__rotate_quarter_turns', 'rotate/quarter_turns', Float),
             ]
+            misses, last = {}, {}
             while not rospy.is_shutdown():
                 status = {}
                 for attr, name, srv_type in services:
                     try:
-                        # quick timeout so we don’t block for a full second
-                        rospy.wait_for_service(name, timeout=0.2)
+                        rospy.wait_for_service(name, timeout=0.5)
                         status[attr] = rospy.ServiceProxy(name, srv_type)
+                        misses[attr] = 0
                     except Exception:
-                        status[attr] = None
+                        # A short network delay is not a dead node: report
+                        # it gone only after 3 misses in a row.
+                        misses[attr] = misses.get(attr, 0) + 1
+                        status[attr] = (last.get(attr)
+                                        if misses[attr] < 3 else None)
+                last = status
                 # emit back to the GUI
                 self.services_updated.emit(status)
                 time.sleep(1)
@@ -816,7 +1236,7 @@ class MainWindow(QMainWindow):
                 self.__velocity.linear.x = -math.sin(radians)
                 self.__velocity.linear.y = math.cos(radians)
                 self.__velocity.angular.z = 0
-    
+
             else:
                 self.__velocity.linear.x = 0
                 self.__velocity.linear.y = 0
@@ -824,13 +1244,63 @@ class MainWindow(QMainWindow):
                     self.__velocity.angular.z = 1
                 elif direction == -2: # "ccw":
                     self.__velocity.angular.z = -1
+            now = time.monotonic()
+            self.__velocity_deadline = now + self.JOG_HOLD_S
+            if self.__velocity_started is None:
+                self.__velocity_started = now
         else:
             self.__velocity.linear.x = 0
             self.__velocity.linear.y = 0
             self.__velocity.angular.z = 0
+            self.__velocity_deadline = 0.0
+            self.__velocity_started = None
+            self.__velocity_zero_bursts = 5   # flush zeros, then fall silent
+
+    def __jog_alive(self):
+        """Is a jog intent verifiably still held?
+
+        The held-set alone cannot be trusted: a release is never delivered if
+        the dialog loses focus mid-hold, so it must still own the keyboard.
+        """
+        window = self.__manual_control_window
+        return (window is not None and window.isActiveWindow()
+                and (bool(self.__keys_held) or self.__jog_buttons_down > 0))
 
     def __publish_velocity(self):
-        self.__motor_control_twist.publish(self.__velocity)
+        """Feed motor_control only while the operator is demonstrably holding.
+
+        This used to republish unconditionally, which kept motor_control's 1 s
+        watchdog permanently fed: one missed release meant a spin forever, with
+        LIDAR safety bypassed since rotation skips __check_blocking. Falling
+        silent once stopped makes that watchdog a real backstop.
+        """
+        moving = (self.__velocity.linear.x or self.__velocity.linear.y
+                  or self.__velocity.angular.z)
+
+        if moving:
+            now = time.monotonic()
+            started = self.__velocity_started
+            if started is not None and now - started > self.JOG_MAX_S:
+                self.logwarn(
+                    f"Manual jog exceeded {self.JOG_MAX_S:.0f}s of continuous "
+                    "motion - stopping. Release and press again to continue.")
+                self.__keys_held.clear()
+                self.__jog_buttons_down = 0
+                self.__update_velocity(False)
+                moving = False
+            elif self.__jog_alive():
+                self.__velocity_deadline = now + self.JOG_HOLD_S
+            elif now >= self.__velocity_deadline:
+                self.__keys_held.clear()
+                self.__jog_buttons_down = 0
+                self.__update_velocity(False)
+                moving = False
+
+        if moving:
+            self.__motor_control_twist.publish(self.__velocity)
+        elif self.__velocity_zero_bursts > 0:
+            self.__velocity_zero_bursts -= 1
+            self.__motor_control_twist.publish(self.__velocity)
 
     def __update_fish_image(self, img_msg: CompressedImage):
         try:
@@ -857,6 +1327,10 @@ class MainWindow(QMainWindow):
             self.logwarn(f"Unexpected error in update_room_image: {e}")
 
     def __update_foma_location(self, location: FomaLocation):
+        raw = (location.world.x, location.world.y)
+        if raw != self.__foma_world_raw:
+            self.__foma_world_raw = raw
+            self.__foma_seen_t = time.monotonic()
         # Convert normalized locations (0..1) to pixel coordinates
         self.__foma_img_location = Vector3(
             location.image.x * self.__room_camera_frame_shape[1],
@@ -1042,7 +1516,14 @@ class MainWindow(QMainWindow):
             if self.__foma_img_location is not None:
                 cx = int(self.__foma_img_location.x)
                 cy = int(self.__foma_img_location.y)
-                cv2.circle(frame, (cx, cy), 5, (0, 255, 0), -1)
+                # Gray: not detected now, last position held.
+                fresh = time.monotonic() - self.__foma_seen_t < 1.0
+                cv2.circle(frame, (cx, cy), 5, (0, 255, 0) if fresh else (150, 150, 150), -1)
+            if self.__goto_target_px is not None and self.__goto_area_px is not None:
+                cv2.polylines(frame, [self.__goto_area_px], True, (255, 200, 0), 1, cv2.LINE_AA)
+            if self.__goto_target_px is not None:
+                cv2.drawMarker(frame, self.__goto_target_px, (255, 0, 255),
+                               cv2.MARKER_CROSS, 24, 2, cv2.LINE_AA)
             self.__top_right_image.setFrame(frame)
         elif self.__map_display_rb.isChecked() and self.__room_map is not None:
             src = self.__room_map.copy()
@@ -1141,6 +1622,43 @@ class MainWindow(QMainWindow):
             self.logerr("GoHome enable service unavailable")
             self.__go_home_enable = None
             self.__go_home_button.setDisabled(True)
+            # If the node died mid-run the latched topic never updates, so the
+            # toggle would read "Stop" forever.
+            self.__update_go_home_state(False)
+
+        # Store the heading hold service proxy when available.
+        hold_proxy = status.get('__heading_hold')
+        if self.__heading_hold is None and hold_proxy is not None:
+            self.__heading_hold = hold_proxy
+            self.__heading_hold_button.setDisabled(False)
+        elif self.__heading_hold is not None and hold_proxy is None:
+            self.__heading_hold = None
+            self.__heading_hold_button.setDisabled(True)
+
+        # Store the Go To service proxy when available.
+        go_to_proxy = status.get('__go_to')
+        if self.__go_to is None and go_to_proxy is not None:
+            self.loginfo("Go To service available")
+            self.__go_to = go_to_proxy
+            self.__go_door_button.setDisabled(False)
+        elif self.__go_to is not None and go_to_proxy is None:
+            self.logerr("Go To service unavailable")
+            self.__go_to = None
+            self.__go_door_button.setDisabled(True)
+
+        # Store the Rotate service proxy when available.
+        rotate_proxy = status.get('__rotate_quarter_turns')
+        if self.__rotate_quarter_turns is None and rotate_proxy is not None:
+            self.loginfo("Rotate service available")
+            self.__rotate_quarter_turns = rotate_proxy
+            self.__rotate_button.setDisabled(False)
+            self.__rotate_input.setDisabled(False)
+        elif self.__rotate_quarter_turns is not None and rotate_proxy is None:
+            self.logerr("Rotate service unavailable")
+            self.__rotate_quarter_turns = None
+            self.__rotate_button.setDisabled(True)
+            self.__rotate_input.setDisabled(True)
+            self.__update_rotate_state(False)
 
         # [ADDED] Store motor_control/set_speed service proxy when available.
         motor_set_speed_proxy = status.get('__motor_set_speed')
@@ -1273,6 +1791,10 @@ class MainWindow(QMainWindow):
             self.__current_trial = trial_count
             self.__subject_id_value_label.setText(subject_id)
             self.__trial_num_value_label.setText(str(trial_count) if trial_count > 0 else "N/A")
+            last = os.path.join(session_path, f"trial_{trial_count}")
+            self.__trial_folder = last if os.path.isdir(last) else None
+            self.__last_trial_duration = ""
+            self.__notes_button.setDisabled(self.__trial_folder is None)
 
             # Count total feedings across all existing trial event logs
             total_fed = 0
@@ -1331,6 +1853,7 @@ class MainWindow(QMainWindow):
         self.__pause_button.setDisabled(False)
         self.__reset_button.setDisabled(False)
         self.__close_button.setDisabled(True)
+        self.__notes_button.setDisabled(False)
 
         if self.__go_home_enable is not None:
             try:
@@ -1367,14 +1890,29 @@ class MainWindow(QMainWindow):
         self.__pause_button.setDisabled(False)
         self.__reset_button.setDisabled(False)
         self.__close_button.setDisabled(True)
+        self.__notes_button.setDisabled(False)
 
         self.__ongoing_trial = True
         self.__control_mode_pub.publish(StringMsg("trial"))
         self.__motor_set_mode("trial")
+        # Pause set the speed to 0: without this the fish cannot drive.
+        if self.__motor_set_speed is not None:
+            self.__motor_set_speed(1.0)
         
         # Log continue event
         self.__log_event("trial_continue", "Trial resumed by user")
         
+    def __cancel_rotation(self, why):
+        """Stop a running quarter turn (Pause, Reset). Speed 0 alone only
+        stalls it, and the turn then raises its power against the stall."""
+        if not self.__rotate_active or self.__rotate_quarter_turns is None:
+            return
+        try:
+            self.__rotate_quarter_turns(0.0)      # 0 = cancel
+            self.__log_event("rotate", f"Rotation cancelled: {why}")
+        except Exception as e:
+            self.logwarn(f"Failed to stop Rotate: {e}")
+
     def __on_pause_click(self):
         self.__start_button.setDisabled(False)
         self.__pause_button.setDisabled(True)
@@ -1386,6 +1924,15 @@ class MainWindow(QMainWindow):
         self.__start_button.clicked.connect(self.__on_continue_click)
 
         self.__ongoing_trial = False
+
+        # Stop a running Go To / Go Home (speed 0 alone only stalls it).
+        if self.__go_home_active and self.__go_home_enable is not None:
+            try:
+                self.__go_home_enable(False)
+            except Exception as e:
+                self.logwarn(f"Failed to stop Go To: {e}")
+
+        self.__cancel_rotation("trial paused")
 
         self.__motor_set_mode("idle")
         self.__control_mode_pub.publish(StringMsg("idle"))
@@ -1411,6 +1958,7 @@ class MainWindow(QMainWindow):
 
         # Stop and reset trial timer
         self.__trial_timer.stop()
+        self.__last_trial_duration = self.__trial_timer_value_label.text()
         self.__trial_start_time = None
         self.__trial_cap_reached = False
         self.__trial_cap_seconds = self.__trial_cap_default
@@ -1423,7 +1971,10 @@ class MainWindow(QMainWindow):
         self.__log_event("light_control", f"Brightness set to 0/255")
         self.__lights_slider.setValue(0)
 
+        self.__cancel_rotation("trial reset")
         self.__motor_set_mode("idle")
+        # Zero now: the fish's last command would run on for up to 1 s.
+        self.__motor_control_vector.publish(Vector3(0, 0, 0))
         self.__motor_set_speed(1.0)
         
         # Log stop event (before stopping writers so event_writer captures it)
@@ -1446,6 +1997,97 @@ class MainWindow(QMainWindow):
                 self.__go_home_enable(False)
             except Exception as e:
                 self.logwarn(f"Failed disabling go_home: {e}")
+
+        # Optional free-text note, saved into this trial's folder
+        self.__open_trial_notes()
+
+    def __open_trial_notes(self):
+        """Edit the note of the running trial, or of the last one.  Save writes
+        notes.txt and the trial's row in session_notes.csv, empty removes
+        both, Skip changes nothing."""
+        folder = self.__trial_folder
+        if folder is None or not os.path.isdir(folder):
+            return
+        notes_path = os.path.join(folder, "notes.txt")
+        csv_path = os.path.join(os.path.dirname(folder), "session_notes.csv")
+
+        existing = ""
+        if os.path.isfile(notes_path):
+            try:
+                with open(notes_path, 'r', encoding='utf-8') as f:
+                    existing = f.read().split("---\n", 1)[-1].rstrip("\n")
+            except Exception as e:
+                self.logwarn(f"Could not read {notes_path}: {e}")
+
+        trial_name = os.path.basename(folder)
+        running = self.__ongoing_trial
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"{trial_name} notes")
+        dialog.resize(500, 300)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel(f"Notes for {trial_name}"
+                                f"{' (running now)' if running else ''} (optional):"))
+        text_edit = QPlainTextEdit()
+        text_edit.setPlainText(existing)
+        layout.addWidget(text_edit)
+        buttons = QHBoxLayout()
+        save_btn = QPushButton("Save")
+        skip_btn = QPushButton("Skip")
+        save_btn.clicked.connect(dialog.accept)
+        skip_btn.clicked.connect(dialog.reject)
+        buttons.addWidget(save_btn)
+        buttons.addWidget(skip_btn)
+        layout.addLayout(buttons)
+        text_edit.setFocus()
+
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        note = text_edit.toPlainText().strip()
+        if not note and not existing:
+            return
+
+        # Read the table first: if that fails, write nothing (never lose rows).
+        header = ["trial", "subject_id", "duration", "written", "note"]
+        rows = []
+        if os.path.isfile(csv_path):
+            try:
+                with open(csv_path, 'r', newline='', encoding='utf-8') as f:
+                    rows = [r for r in csv.DictReader(f) if r.get("trial") != trial_name]
+            except Exception as e:
+                QMessageBox.warning(self, "Notes", f"Could not read {csv_path}, "
+                                    f"nothing saved:\n{e}")
+                return
+
+        written = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        subject_id = self.__subject_id_value_label.text()
+        duration = (self.__trial_timer_value_label.text() if running
+                    else self.__last_trial_duration)
+        try:
+            if note:
+                with open(notes_path, 'w', encoding='utf-8') as f:
+                    f.write(f"Trial: {trial_name}\n"
+                            f"Subject ID: {subject_id}\n"
+                            f"Duration: {duration}{' (running)' if running else ''}\n"
+                            f"Written: {written}\n"
+                            f"---\n{note}\n")
+                rows.append({"trial": trial_name, "subject_id": subject_id,
+                             "duration": duration, "written": written,
+                             "note": note})
+                rospy.loginfo(f"Saved trial notes: {notes_path}")
+            elif os.path.isfile(notes_path):
+                os.remove(notes_path)
+                rospy.loginfo(f"Removed trial notes: {notes_path}")
+        except Exception as e:
+            QMessageBox.warning(self, "Notes", f"Could not save notes:\n{e}")
+            return
+
+        try:
+            with open(csv_path, 'w', newline='', encoding='utf-8') as f:
+                writer = csv.DictWriter(f, fieldnames=header)
+                writer.writeheader()
+                writer.writerows(rows)
+        except Exception as e:
+            QMessageBox.warning(self, "Notes", f"Could not update session_notes.csv:\n{e}")
 
     def __spawn_sidebyside_batch(self):
         """Spawn one detached batch worker at GUI close that builds side-by-side

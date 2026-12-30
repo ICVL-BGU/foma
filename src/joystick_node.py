@@ -6,7 +6,7 @@ from sensor_msgs.msg import Joy
 from std_msgs.msg import String, Float32, Bool
 from geometry_msgs.msg import Vector3, Twist
 from std_srvs.srv import Trigger, TriggerRequest, SetBool, SetBoolRequest
-from foma.srv import Float
+from foma.srv import Float, String as ModeSrv
 
 class JoystickNode(AbstractNode):
     def __init__(self):
@@ -16,6 +16,10 @@ class JoystickNode(AbstractNode):
         self.mode = "manual"  # default mode
         rospy.Subscriber("control/mode", String, self.set_mode)
         self.mode_pub = rospy.Publisher("control/mode", String, queue_size=1)
+        # motor_control follows the fish only in 'trial'; taking over must
+        # switch it off there too, or fish and sticks drive at once.
+        self.motor_mode_srv = rospy.ServiceProxy("motor_control/set_mode", ModeSrv)
+        self.resume_mode = None   # mode to return to when handing back (e.g. 'trial')
 
         #  publishers to MotorControlNode 
         self.pub_vector = rospy.Publisher("motor_control/vector", Vector3, queue_size=1, tcp_nodelay=True)
@@ -43,10 +47,17 @@ class JoystickNode(AbstractNode):
         #goHome toggle (optional)
         self.go_home_srv = rospy.ServiceProxy("go_home/enable", SetBool)
         rospy.Subscriber("go_home/enabled", Bool, self.on_go_home_state)
+        rospy.Subscriber("rotate/active", Bool, self.on_spin_state)
 
         self.go_home_active = False
+        self.spin_active = False
         self.lidar_bypassed = False
         self.current_speed = 1.0
+
+        # The real bypass state: motor_control also turns it off by itself
+        # (trial start, Go To), so a local copy would drift.
+        rospy.Subscriber("motor_control/lidar_bypassed", Bool,
+                         lambda m: setattr(self, 'lidar_bypassed', bool(m.data)))
 
         # joystick subscriber
         rospy.Subscriber("/joy", Joy, self.on_joy, queue_size=1, tcp_nodelay=True)
@@ -55,12 +66,54 @@ class JoystickNode(AbstractNode):
         self.prev_buttons = []
    
     def set_mode(self, msg: String):
+        was_driving = self.mode == "joystick"
         self.mode = msg.data
-        rospy.loginfo(f"[joystick_node] Control mode set to: {self.mode}")
+        if was_driving and self.mode != "joystick":
+            # Someone else (GUI manual window, trial start) took control:
+            # never leave our last stick command running.
+            self.stop_motion()
+        rospy.logdebug(f"[joystick_node] Control mode set to: {self.mode}")
+
+    def set_motor_mode(self, mode):
+        try:
+            self.motor_mode_srv(mode)
+        except rospy.ServiceException as e:
+            rospy.logerr(f"[joystick_node] motor_control/set_mode failed: {e}")
+
+    def set_speed(self, speed):
+        try:
+            self.speed_srv(speed)
+        except rospy.ServiceException as e:
+            rospy.logerr(f"[joystick_node] motor_control/set_speed failed: {e}")
+
+    def take_control(self):
+        """Joystick overrides whoever drives now; remembers a trial to resume."""
+        if self.mode == "joystick":
+            return
+        self.resume_mode = self.mode if self.mode == "trial" else None
+        self.set_motor_mode("joystick")       # fish commands ignored from here
+        # Pause leaves the speed at 0: taking control must give a speed to drive with.
+        self.set_speed(1.0)
+        self.mode_pub.publish(String("joystick"))
+        rospy.loginfo("[joystick_node] Switched to joystick mode")
+
+    def release_control(self):
+        """Hand back: to the fish if a trial was running, else to nobody."""
+        self.stop_motion()
+        back = self.resume_mode or "manual"
+        self.resume_mode = None
+        self.set_motor_mode("trial" if back == "trial" else "idle")
+        self.mode_pub.publish(String(back))
+        rospy.loginfo(f"[joystick_node] Switched to {back} mode")
 
     def on_go_home_state(self, msg: Bool):
         self.go_home_active = msg.data
-        rospy.loginfo(f"[joystick_node] Go Home active: {self.go_home_active}")
+        rospy.logdebug(f"[joystick_node] Go Home active: {self.go_home_active}")
+
+    def on_spin_state(self, msg: Bool):
+        self.spin_active = msg.data
+        if self.spin_active:
+            rospy.loginfo("[joystick_node] Spin active — sticks disabled")
 
     def stop_motion(self):
         self.pub_vector.publish(Vector3(0.0, 0.0, 0.0))
@@ -111,13 +164,14 @@ class JoystickNode(AbstractNode):
             try:
                 self.stop_motion()  # stop before switching modes
                 if self.go_home_active:
-                    self.go_home_srv(False)  # disable go home if active
-                if self.mode != "joystick":
-                    self.mode_pub.publish(String("joystick"))
-                    rospy.loginfo("[joystick_node] Switched to joystick mode")
+                    # X stops Go Home and leaves the robot with the joystick,
+                    # also if the joystick already had control.
+                    self.go_home_srv(False)
+                    self.take_control()      # no-op if already in joystick mode
+                elif self.mode != "joystick":
+                    self.take_control()
                 else:
-                    self.mode_pub.publish(String("manual"))
-                    rospy.loginfo("[joystick_node] Switched to manual mode")
+                    self.release_control()
             except rospy.ServiceException as e:
                 rospy.logerr(f"[joystick_node] Mode switch failed: {e}")
                 
@@ -125,7 +179,9 @@ class JoystickNode(AbstractNode):
         if BTN_Y and not self.prev_buttons[3]:
             try:
                 self.stop_motion()  # stop before switching modes
-                self.mode_pub.publish(String("joystick"))  # ensure we’re in joystick mode
+                # No take_control: motor_control ignores the fish while Go Home
+                # runs, and whoever drove before (fish or joystick) drives again
+                # when it ends.
                 self.go_home_srv(not self.go_home_active)
                 rospy.loginfo(f"[joystick_node] Go Home toggled to: {not self.go_home_active}")
             except rospy.ServiceException as e:
@@ -158,8 +214,8 @@ class JoystickNode(AbstractNode):
             self.handle_loading_sequence()
 
         #  movement: rotate or translate 
-        # only move the robot when in joystick mode
-        if self.mode != "joystick":
+        # only move the robot when in joystick mode AND go_home/spin are not active
+        if self.mode != "joystick" or self.go_home_active or self.spin_active:
             self.prev_buttons = msg.buttons[:]  # still update state
             return
 

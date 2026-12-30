@@ -2,6 +2,7 @@
 import rospy
 import csv
 import os
+import threading
 from abstract_node import AbstractNode
 from foma.srv import Write, WriteRequest, WriteResponse
 from foma.msg import TrialEvent
@@ -25,11 +26,18 @@ class EventWriterNode(AbstractNode):
         self.__csv_writer  = None
         self.__folder      = ""
         self.__subscriber  = None
+        # One lock around every write and the close (callbacks run in threads).
+        self.__lock        = threading.Lock()
 
         rospy.Service(f'{node_name}/write', Write, self.__set_write)
         rospy.on_shutdown(self.__on_shutdown)
 
     def __start_trial(self):
+        # A start while still writing: close the previous log first, or every
+        # event is written twice (two subscribers).
+        if self.__subscriber is not None or self.__csv_file is not None:
+            self.logwarn("Start while still writing: closing the previous log first.")
+            self.__stop_trial()
         if not os.path.exists(self.__folder):
             self.logerr(f"Trial folder does not exist: {self.__folder}")
             return
@@ -54,18 +62,20 @@ class EventWriterNode(AbstractNode):
 
         rospy.sleep(0.1)
 
-        if self.__csv_file is not None:
-            self.__csv_file.close()
-            self.__csv_file = None
-            self.__csv_writer = None
-            self.loginfo("Closed event log file.")
+        with self.__lock:
+            if self.__csv_file is not None:
+                self.__csv_file.close()
+                self.__csv_file = None
+                self.__csv_writer = None
+                self.loginfo("Closed event log file.")
 
     def __event_callback(self, event: TrialEvent):
-        if not self.__write or self.__csv_writer is None:
-            return
         stamp = event.stamp.to_sec() if event.stamp.to_sec() > 0 else rospy.Time.now().to_sec()
-        self.__csv_writer.writerow([stamp, event.event_type, event.details])
-        self.__csv_file.flush()
+        with self.__lock:
+            if not self.__write or self.__csv_writer is None:
+                return
+            self.__csv_writer.writerow([stamp, event.event_type, event.details])
+            self.__csv_file.flush()
         self.loginfo(f"Event logged: {event.event_type} - {event.details}")
 
     def __set_write(self, write: WriteRequest):

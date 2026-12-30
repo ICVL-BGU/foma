@@ -65,10 +65,14 @@ class FishDetectionNode(AbstractNode):
         
         if kps.shape[1] == 0:
             self.no_fish_count += 1
+            # linear.z = 1 only on a frame where the fish was really detected;
+            # repeats of the last direction and "no fish" carry 0.
             if self.no_fish_count >= 10:
-                self.fish_state_pub.publish(TwistStamped(twist = Twist(linear=Vector3(0, 0, 0)), header = Header(stamp = timestamp)))  # fish not detected for 5 frames
+                self.fish_state_pub.publish(TwistStamped(twist = Twist(linear=Vector3(0, 0, 0)), header = Header(stamp = timestamp)))  # fish not detected for 10 frames
             else:
-                self.fish_state_pub.publish(TwistStamped(twist = self.direction, header = Header(stamp = timestamp)))  # send previous direction
+                d = self.direction
+                repeat = Twist(linear=Vector3(d.linear.x, d.linear.y, 0), angular=d.angular)
+                self.fish_state_pub.publish(TwistStamped(twist = repeat, header = Header(stamp = timestamp)))  # send previous direction
             return
         else:
             self.no_fish_count = 0  # reset no fish count if fish is detected
@@ -93,7 +97,7 @@ class FishDetectionNode(AbstractNode):
         #     self.fish_state_pub.publish(TwistStamped(twist = self.direction, header = Header(stamp = timestamp)))  # send previous direction
         #     return
 
-        self.direction = Twist(linear=Vector3(x, y, 0), angular=Vector3(dx, -dy, 0))
+        self.direction = Twist(linear=Vector3(x, y, 1.0), angular=Vector3(dx, -dy, 0))
         self.prev_tail = points[1]
         self.fish_state_pub.publish(TwistStamped(twist = self.direction, header = Header(stamp = timestamp)))
 
