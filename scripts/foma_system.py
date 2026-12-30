@@ -18,6 +18,7 @@ import datetime
 import os
 import re
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -344,6 +345,7 @@ class System:
             time.sleep(2)                    # let the nodes flush their logs
         if self.pi:
             fetch_pi_logs(self.pi)
+        copy_station_ros_logs()
         for p in reversed(self.procs):
             try:
                 os.killpg(os.getpgid(p.pid), signal.SIGINT)
@@ -378,6 +380,32 @@ def fetch_pi_logs(pi, dest_root=LOG_DIR):
         return dest
     except Exception as e:
         warn(f"Could not copy the Pi logs: {e}")
+        return None
+
+
+def copy_station_ros_logs(dest_root=LOG_DIR):
+    """Copy the station's newest ROS log run into ~/foma_logs too."""
+    try:
+        run = os.path.realpath(os.path.expanduser("~/.ros/log/latest"))
+        if not os.path.isdir(run):
+            return None
+        stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M")
+        dest = os.path.join(dest_root, f"{stamp}_station_ros_{os.path.basename(run)[:8]}")
+        shutil.copytree(run, dest, dirs_exist_ok=True)
+        return dest
+    except Exception as e:
+        warn(f"Could not copy the station ROS logs: {e}")
+        return None
+
+
+def zip_logs(root=LOG_DIR):
+    """Pack everything in ~/foma_logs into ~/foma_logs.zip (one file to send)."""
+    try:
+        out = shutil.make_archive(root, "zip", os.path.dirname(root), os.path.basename(root))
+        do(f"All logs are in {root}  ->  send this one file: {out}")
+        return out
+    except Exception as e:
+        warn(f"Could not zip the logs: {e}")
         return None
 
 
@@ -429,6 +457,7 @@ def main():
     finally:
         s.stop()
         say("Everything stopped.", "ok")
+    zip_logs()
 
 
 if __name__ == "__main__":

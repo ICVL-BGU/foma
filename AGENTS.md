@@ -50,7 +50,7 @@ Both scripts must:
    command, set the speed to 0, stop Go Home / Go To and any quarter
    turn, and stop processes the script started (only those).
 4. Log every test as PASS / FAIL / WARN / SKIP with measured values and
-   the expected range, into `~/foma_test_logs/<date>_<topic>_<auto|operator>.log`.
+   the expected range, into `~/foma_logs/tests/<date>_<topic>_<auto|operator>.log`.
    End the log with a summary table and the git commit of the station
    and of the Pi. Print the log's path at the end.
 5. Not feed the fish, empty the feeder or change the lights unless the

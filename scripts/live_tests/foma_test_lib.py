@@ -9,7 +9,7 @@ helpers here:
   and foma.launch on the Pi over SSH (address from FOMA_PI_SSH or a prompt),
 - run every test in its own try/timeout and log PASS / FAIL / WARN / SKIP,
 - always leave the robot safe on exit, Ctrl-C or crash,
-- write ~/foma_test_logs/<date>_<topic>_<kind>.log with a summary at the end.
+- write ~/foma_logs/tests/<date>_<topic>_<kind>.log with a summary at the end.
 """
 import atexit
 import datetime
@@ -28,7 +28,7 @@ import foma_system  # noqa: E402
 
 ROS_SETUP = ["/opt/ros/noetic/setup.bash", os.path.expanduser("~/ros_ws/devel/setup.bash")]
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-LOG_DIR = os.path.expanduser("~/foma_test_logs")
+LOG_DIR = os.path.expanduser("~/foma_logs/tests")
 
 STATION_NODES = ["/gui_node", "/ceiling_camera", "/fish_detection_node", "/localization_node",
                  "/light_dimmer_node", "/go_home_node", "/joystick_node", "/event_writer",
@@ -217,7 +217,11 @@ class TestRun:
         self.say(f"Station commit: {self.local_commit()}")
         self.say(f"Pi commit:      {self.pi_commit()}")
         self.say(f"Log: {self.log_path}")
-        self.say("Send this log file back to Claude.")
+        try:
+            self._log.flush()
+        except Exception:
+            pass
+        foma_system.zip_logs()
         try:
             self._log.close()
         except Exception:
@@ -338,6 +342,8 @@ class TestRun:
             d = foma_system.fetch_pi_logs(self.pi_ssh)
             if d:
                 self.say(f"Robot (Pi) ROS logs copied to {d}")
+        if sysm is None:
+            foma_system.copy_station_ros_logs()
 
 
 # ---------------------------------------------------------------- ROS I/O
