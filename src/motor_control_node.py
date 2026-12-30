@@ -75,7 +75,9 @@ class MotorControlNode(AbstractNode):
                                             ,port = g('/MOTOR_PORT')
                                             ,speed = g('/MOTOR_SPEED'))
         except BadPinFactory as e:
-            self.logerr("MotorControlNode: "+e.msg)
+            # No GPIO: run without motors instead of failing every tick.
+            self.__motor_control = None
+            self.logerr("MotorControlNode: no motors, GPIO unavailable: " + str(e))
 
         self.__scans = None
         self.__movement = 'linear'  # or 'rotate'
@@ -489,7 +491,8 @@ class MotorControlNode(AbstractNode):
     def __move_with_rotation(self, h_component, v_component, rotation):
         if self.__movement != 'linear':
             self.__movement = 'linear'
-            self.__motor_control.reset_encoders()
+            if self.__motor_control:
+                self.__motor_control.reset_encoders()
         if self.__motor_control:
             self.__motor_control.move(h_component * self.__speed,
                                       v_component * self.__speed,
@@ -502,7 +505,8 @@ class MotorControlNode(AbstractNode):
     def __move_by_components(self, h_component, v_component):
         if self.__movement != 'linear':
             self.__movement = 'linear'
-            self.__motor_control.reset_encoders()
+            if self.__motor_control:
+                self.__motor_control.reset_encoders()
 
         # Send final components to motor
         if self.__motor_control:
@@ -727,7 +731,8 @@ class MotorControlNode(AbstractNode):
         """
         if self.__movement != 'rotate':
             self.__movement = 'rotate'
-            self.__motor_control.reset_encoders()
+            if self.__motor_control:
+                self.__motor_control.reset_encoders()
 
         if self.__motor_control:
             self.__motor_control.rotate(z_value * self.__speed)

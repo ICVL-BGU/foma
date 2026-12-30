@@ -607,8 +607,6 @@ class MainWindow(QMainWindow):
             except Exception as e:
                 self.logwarn(f"Failed to stop Rotate: {e}")
 
-        # Log manual control start
-        self.__log_event("manual_control", "Manual control window opened")
 
         self.__manual_control_window = QDialog(self)
         self.__manual_control_window.setWindowTitle("Manual Robot Control")
