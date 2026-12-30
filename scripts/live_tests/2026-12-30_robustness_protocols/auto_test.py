@@ -10,7 +10,7 @@ questions at the start):
 - cameras and fish detection (detected flag)
 - writers: all start/stop, fish "detected" column, start-while-writing,
   HDF5 pack + verify + CSV delete, export back
-- feeder queue and lights (only if you agree)
+- feeder queue, feeder busy while emptying, lights (only if you agree)
 
 Run on the station PC with the robot in the room, GUI open but no trial
 running:
@@ -56,6 +56,8 @@ TEST_ROOT = os.path.expanduser("~/trial_output/_live_test_" + time.strftime("%Y%
 drive_ok = R.ask("Is the area around the robot clear, so it may drive slowly, "
                  "turn in place and run Go To / Go Home?", default=False)
 feed_ok = R.ask("May the test feed twice (food goes into the tank)?", default=False)
+empty_ok = R.ask("May the test EMPTY the feeder (all food drops out: hold a cup "
+                 "under it, or skip)?", default=False)
 lights_ok = R.ask("May the test switch the room lights off and on?", default=False)
 
 speed_l = L.Listener("motor_control/speed", TwistStamped)
@@ -545,6 +547,24 @@ def t_feeder_queue():
     return f"two feeds both succeeded ({times[0]:.1f} s, {times[1]:.1f} s)"
 
 
+def t_feeder_empty_refuses():
+    if not empty_ok:
+        raise L.Skip("emptying not allowed (answered no)")
+    r = L.call("fish_feeder/empty", Trigger, timeout=5)
+    L.expect(r.success, f"empty refused: {r.message}")
+    time.sleep(0.3)
+    f = L.call("fish_feeder/feed", Trigger, timeout=5)
+    b = L.call("fish_feeder/reverse", Trigger, timeout=5)
+    e = L.call("fish_feeder/empty", Trigger, timeout=5)
+    R.note(f"during empty: feed={f.success} {f.message!r}, reverse={b.success} "
+           f"{b.message!r}, empty again={e.success} {e.message!r}")
+    L.expect(not f.success and "empty" in f.message.lower(), "feed was not refused while emptying")
+    L.expect(not b.success, "reverse was not refused while emptying")
+    L.expect(not e.success, "a second empty was accepted")
+    time.sleep(15)                      # let the disc finish its turn
+    return "feed, reverse and a second empty all refused while emptying"
+
+
 def t_lights():
     if not lights_ok:
         raise L.Skip("lights not allowed (answered no)")
@@ -585,6 +605,7 @@ tests = [
     ("writer: start while writing", t_writers_restart, 60),
     ("writer: HDF5 pack/verify/export", t_hdf5, 120),
     ("feeder: two feeds queued", t_feeder_queue, 90),
+    ("feeder: busy while emptying", t_feeder_empty_refuses, 60),
     ("lights: off/on", t_lights, 15),
 ]
 

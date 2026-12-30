@@ -14,8 +14,15 @@ Covers:
 - gamepad X takes and gives back control
 - single cyan arrow on the fish video (double-arrow fix)
 - LIDAR unplug: lidar/status, GUI LIDAR row, reconnect
-- room camera reconnect
+- Pause and Reset cancel a running quarter turn; Reset sends a zero command
+- room camera reconnect, and the room recorder continuing in a new part file
 - HDF5 packing of the session after the GUI closes
+- the real fish camera, then (last, about 1 minute) the only step with a real
+  fish: the script says when to put the fish in and when to take it out
+
+Everything before the last step uses a recorded fish video, no fish needed.
+The fish camera's automatic reopen (after 20 failed frames) can't be tested
+without breaking the camera, so it is not tested.
 
 Run on the station PC with the robot in the room and the GUI open (no
 trial running):
@@ -35,6 +42,8 @@ L.ensure_ros_env()
 
 import rospy  # noqa: E402
 from std_msgs.msg import Bool, String as StringMsg  # noqa: E402
+from geometry_msgs.msg import Vector3, TwistStamped  # noqa: E402
+from foma.srv import Float, String  # noqa: E402
 from sensor_msgs.msg import CompressedImage  # noqa: E402
 from foma.msg import TrialEvent  # noqa: E402
 
@@ -51,6 +60,9 @@ gh_res = L.Listener("go_home/result", StringMsg)
 gh_en = L.Listener("go_home/enabled", Bool)
 rot_res = L.Listener("rotate/result", StringMsg)
 lidar_status = L.Listener("lidar/status", StringMsg)
+rot_act = L.Listener("rotate/active", Bool)
+vec = L.Listener("motor_control/vector", Vector3)
+speed = L.Listener("motor_control/speed", TwistStamped)
 time.sleep(1.0)
 
 AUTO_RESET = int(rospy.get_param("/TRIAL_UP_AUTO_RESET_S", 30))
@@ -212,6 +224,55 @@ def t_reset_next_trial():
     return f"{stop.details} -> {start.details}"
 
 
+def start_long_turn():
+    """4 quarter turns: long enough for the operator to press a button."""
+    t = time.time()
+    r = L.call("rotate/quarter_turns", Float, 4.0)
+    L.expect(r.result, "the turn was refused: " +
+             str([m.data for _, m in rot_res.since(t - 0.5)]))
+    a = rot_act.wait_for(lambda m: m.data is True, 3, since=t)
+    L.expect(a is not None, "rotate/active never became True")
+    return t
+
+
+def turn_cancelled(t, timeout=30):
+    m = rot_res.wait_for(lambda m: m.data.startswith("cancelled"), timeout, since=t)
+    L.expect(m is not None, "the turn was not cancelled")
+    a = rot_act.wait_for(lambda m: m.data is False, 3, since=t)
+    L.expect(a is not None, "rotate/active stayed True")
+    z = speed.wait_for(lambda m: abs(m.twist.angular.z) < 1e-6 and
+                       abs(m.twist.linear.x) + abs(m.twist.linear.y) < 1e-6, 3, since=time.time())
+    L.expect(z is not None, "wheels still commanded after the cancel")
+    return m.data
+
+
+def t_pause_cancels_turn():
+    Step("The robot will turn in place (4 quarter turns). As soon as it turns, "
+         "press Pause in the GUI.")
+    Step.wait_enter("Press Enter to start the turn (or s to skip):")
+    t = start_long_turn()
+    R.say("    -> press Pause now")
+    res = turn_cancelled(t)
+    instruct("Press Continue in the GUI.")
+    return res
+
+
+def t_reset_cancels_turn():
+    Step("The robot will turn in place again. As soon as it turns, press Reset "
+         "in the GUI (then Skip on the notes).")
+    Step.wait_enter("Press Enter to start the turn (or s to skip):")
+    t = start_long_turn()
+    R.say("    -> press Reset now")
+    stop = ev("trial_stop", 60, t)
+    L.expect(stop is not None, "no trial_stop (Reset not pressed?)")
+    res = turn_cancelled(t)
+    z = vec.wait_for(lambda m: m.x == 0 and m.y == 0, 2, since=t)
+    L.expect(z is not None, "Reset did not publish a zero motor_control/vector")
+    fish = ev("fish_control_start", 240, t)
+    L.expect(fish is not None, "next trial: the fish never got control")
+    return f"{res}; zero command sent; next trial running"
+
+
 def t_pause_during_setup():
     t = time.time()
     instruct("""
@@ -281,12 +342,33 @@ def t_ceiling_reconnect():
                 gap_start = now
                 R.note("room camera frames stopped")
             if gap_start and last and last[0] > gap_start:
-                return f"frames back {last[0] - gap_start:.0f} s after they stopped"
+                back = last[0] - gap_start
+                R.note(f"frames back {back:.0f} s after they stopped; waiting 20 s for the recorder")
+                time.sleep(20)
+                folder = current_trial_folder()
+                L.expect(folder, "no live_test trial folder to check the room recording in")
+                parts = sorted(f for f in os.listdir(folder) if f.startswith("room_video"))
+                sizes = {f: os.path.getsize(os.path.join(folder, f)) for f in parts}
+                R.note(f"{os.path.basename(folder)}: {sizes}")
+                L.expect(any("_part" in f and sizes[f] > 0 for f in parts),
+                         "room_recorder did not continue into a room_video_partN.mp4")
+                return f"frames back after {back:.0f} s; recorder continued: {parts}"
             time.sleep(0.5)
         L.expect(gap_start is not None, "frames never stopped (cable not unplugged?)")
         raise AssertionError("room camera did not come back within 180 s")
     finally:
         lst.close()
+
+
+def current_trial_folder():
+    root = os.path.expanduser("~/trial_output")
+    sess = sorted((os.path.join(root, d) for d in os.listdir(root) if d.endswith("-live_test")),
+                  key=os.path.getmtime)
+    if not sess:
+        return None
+    trials = sorted((os.path.join(sess[-1], d) for d in os.listdir(sess[-1])
+                     if d.startswith("trial_")), key=os.path.getmtime)
+    return trials[-1] if trials else None
 
 
 def t_hdf5_after_close():
@@ -317,6 +399,70 @@ def t_hdf5_after_close():
     return f"{len(trials)} trials packed; protocol.json and session_events.csv present"
 
 
+def t_real_camera():
+    """Back to the real fish camera (the replay stops)."""
+    sysm = R.system
+    for p in list(sysm.procs):
+        if "fake_fish_camera" in " ".join(map(str, p.args)):
+            import signal as _s
+            os.killpg(os.getpgid(p.pid), _s.SIGINT)
+            p.wait(10)
+            sysm.procs.remove(p)
+    if not R.pi_ssh:
+        raise L.Skip("no SSH to the Pi")
+    if "/video_camera_node" not in sysm.nodes():
+        src = "source /opt/ros/noetic/setup.bash; source ~/ros_ws/devel/setup.bash"
+        sysm.spawn(["ssh", "-tt", R.pi_ssh,
+                    f"bash -ic '{src}; rosrun foma video_camera_node.py __name:=video_camera_node'"],
+                   "pi_real_fish_camera")
+        sysm.pi_started = True
+    hz = 0
+    for _ in range(10):
+        time.sleep(3)
+        hz, _ = L.rate("fish_camera/image", CompressedImage, 3.0)
+        if hz > 10:
+            break
+    L.expect(hz >= 15, f"real fish camera at {hz:.1f} fps, want ~20")
+    return f"real camera {hz:.1f} fps"
+
+
+def t_real_fish():
+    """The only step with a fish: detection and the fish driving, ~1 minute."""
+    if not R.ask("Run the short real-fish test (about 1 minute with the fish in the "
+                 "tank)? The robot will drive by the fish.", default=True):
+        raise L.Skip("operator declined")
+    if not R.ask("Is the area around the robot clear?", default=False):
+        raise L.Skip("area not clear")
+    instruct("PUT THE FISH IN THE TANK now. Press Enter when it is in.")
+    t_in = time.time()
+    try:
+        time.sleep(5)
+        _, items = L.rate("fish_detection/state", TwistStamped, 20.0)
+        L.expect(items, "nothing on fish_detection/state")
+        det = sum(1 for _, m in items if m.twist.linear.z == 1) / len(items)
+        R.note(f"fish detected in {det:.0%} of {len(items)} frames")
+        L.call("motor_control/set_mode", String, "trial")
+        L.call("motor_control/set_speed", Float, 0.5)
+        t = time.time()
+        time.sleep(30)
+        moving = [m for _, m in speed.since(t)
+                  if abs(m.twist.linear.x) + abs(m.twist.linear.y) > 1e-3]
+        frac = len(moving) / max(1, len(speed.since(t)))
+        R.note(f"fish drove the robot {frac:.0%} of 30 s")
+    finally:
+        try:
+            L.call("motor_control/set_mode", String, "idle")
+        except Exception:
+            pass
+        R.make_safe(quiet=True)
+        Step(f"YOU CAN TAKE THE FISH OUT NOW (it was in for {time.time() - t_in:.0f} s).")
+        Step.wait_enter("Press Enter when the fish is out:")
+    L.expect(det >= 0.3, f"fish detected in only {det:.0%} of frames")
+    if frac < 0.05:
+        raise L.Warn(f"fish detected {det:.0%}, but it drove only {frac:.0%} of the time")
+    return f"detected {det:.0%}, drove {frac:.0%} of 30 s"
+
+
 tests = [
     ("protocol: setup at Start", t_protocol_setup, 400),
     ("gui: single speed arrow", t_single_arrow, 300),
@@ -324,17 +470,21 @@ tests = [
     ("time-up: Snooze keeps the trial", t_snooze, 240),
     ("time-up: automatic Reset + next trial", t_auto_reset, 500),
     ("reset: starts the next trial", t_reset_next_trial, 400),
+    ("pause: cancels a quarter turn", t_pause_cancels_turn, 300),
+    ("reset: cancels a turn, sends zero", t_reset_cancels_turn, 500),
     ("pause: during setup, Continue redoes it", t_pause_during_setup, 500),
     ("joystick: X takes and gives back", t_joystick, 150),
     ("lidar: unplug and reconnect", t_lidar_unplug, 300),
     ("camera: room camera reconnect", t_ceiling_reconnect, 300),
     ("hdf5: session packed after Close", t_hdf5_after_close, 900),
+    ("camera: real fish camera back", t_real_camera, 120),
+    ("fish: real fish detection and driving", t_real_fish, 600),
 ]
 
 try:
     for name, fn, timeout in tests:
         R.test(name, fn, timeout)
 finally:
-    for lst in (events, mode, gh_res, gh_en, rot_res, lidar_status):
+    for lst in (events, mode, gh_res, gh_en, rot_res, lidar_status, rot_act, vec, speed):
         lst.close()
     R.finish()
