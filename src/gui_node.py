@@ -1895,6 +1895,17 @@ class MainWindow(QMainWindow):
         # Log continue event
         self.__log_event("trial_continue", "Trial resumed by user")
         
+    def __cancel_rotation(self, why):
+        """Stop a running quarter turn (Pause, Reset). Speed 0 alone only
+        stalls it, and the turn then raises its power against the stall."""
+        if not self.__rotate_active or self.__rotate_quarter_turns is None:
+            return
+        try:
+            self.__rotate_quarter_turns(0.0)      # 0 = cancel
+            self.__log_event("rotate", f"Rotation cancelled: {why}")
+        except Exception as e:
+            self.logwarn(f"Failed to stop Rotate: {e}")
+
     def __on_pause_click(self):
         self.__start_button.setDisabled(False)
         self.__pause_button.setDisabled(True)
@@ -1913,6 +1924,8 @@ class MainWindow(QMainWindow):
                 self.__go_home_enable(False)
             except Exception as e:
                 self.logwarn(f"Failed to stop Go To: {e}")
+
+        self.__cancel_rotation("trial paused")
 
         self.__motor_set_mode("idle")
         self.__control_mode_pub.publish(StringMsg("idle"))
@@ -1951,7 +1964,10 @@ class MainWindow(QMainWindow):
         self.__log_event("light_control", f"Brightness set to 0/255")
         self.__lights_slider.setValue(0)
 
+        self.__cancel_rotation("trial reset")
         self.__motor_set_mode("idle")
+        # Zero now: the fish's last command would run on for up to 1 s.
+        self.__motor_control_vector.publish(Vector3(0, 0, 0))
         self.__motor_set_speed(1.0)
         
         # Log stop event (before stopping writers so event_writer captures it)
