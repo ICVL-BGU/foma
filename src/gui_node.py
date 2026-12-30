@@ -119,6 +119,10 @@ class MainWindow(QMainWindow):
         self.__display_timer.timeout.connect(self.__pump_displays)
         self.__display_timer.start(40)  # 25 Hz display refresh
 
+        self.__lidar_status_timer = QTimer(self)
+        self.__lidar_status_timer.timeout.connect(self.__refresh_lidar_status)
+        self.__lidar_status_timer.start(250)
+
         # Trial timer: ticks once per second while a trial is running
         self.__trial_timer = QTimer(self)
         self.__trial_timer.timeout.connect(self.__update_trial_timer)
@@ -174,6 +178,9 @@ class MainWindow(QMainWindow):
         self.__velocity = Twist()
         self.__foma_speed = Twist()
         self.__blocked_directions = None
+        self.__lidar_status = None          # last lidar/status
+        self.__lidar_seen_t = None          # monotonic time lidar/blocked last arrived
+        self.__lidar_label_state = None
 
         # Services
         self.__motor_control_system_check = None
@@ -281,6 +288,8 @@ class MainWindow(QMainWindow):
         self.__BC_layout.addWidget(self.__foma_img_position_value_label, 4, 1, alignment=Qt.AlignCenter)
         self.__BC_layout.addWidget(self.__foma_room_position_text_label, 5, 0, alignment=Qt.AlignCenter)
         self.__BC_layout.addWidget(self.__foma_room_position_value_label, 5, 1, alignment=Qt.AlignCenter)
+        self.__BC_layout.addWidget(self.__lidar_status_text_label, 6, 0, alignment=Qt.AlignCenter)
+        self.__BC_layout.addWidget(self.__lidar_status_value_label, 6, 1, alignment=Qt.AlignCenter)
         
         self.__BC_widget = QFrame()
         self.__BC_widget.setFrameStyle(QFrame.Shape.Box | QFrame.Shadow.Raised)
@@ -517,6 +526,12 @@ class MainWindow(QMainWindow):
         self.__foma_room_position_value_label = QLabel("N/A")
         self.__foma_room_position_value_label.setAlignment(Qt.AlignHCenter)
 
+        # LIDAR status: lidar/status, and whether lidar/blocked still arrives
+        self.__lidar_status_text_label = QLabel("LIDAR:")
+        self.__lidar_status_text_label.setAlignment(Qt.AlignHCenter)
+        self.__lidar_status_value_label = QLabel("N/A")
+        self.__lidar_status_value_label.setAlignment(Qt.AlignHCenter)
+
     def __init_control_widgets(self):
         # Start button init
         self.__start_button = QPushButton()
@@ -559,6 +574,8 @@ class MainWindow(QMainWindow):
         rospy.Subscriber('ceiling_camera/image', CompressedImage, self.__update_room_image, queue_size=1, tcp_nodelay=True)
         rospy.Subscriber('localization/location', FomaLocation, self.__update_foma_location, queue_size=1, tcp_nodelay=True)
         rospy.Subscriber('lidar/blocked', Int16MultiArray, self.__update_blocked_directions, queue_size=1, tcp_nodelay=True)
+        rospy.Subscriber('lidar/status', StringMsg,
+                         lambda m: setattr(self, '_MainWindow__lidar_status', m.data), queue_size=1)
         rospy.Subscriber('motor_control/speed', TwistStamped, self.__update_foma_speed, queue_size=1, tcp_nodelay=True)
         rospy.Subscriber('go_home/enabled', Bool, self.__on_go_home_state, queue_size=1, tcp_nodelay=True)
         rospy.Subscriber('rotate/active', Bool, self.__on_rotate_state, queue_size=1, tcp_nodelay=True)
@@ -1362,6 +1379,30 @@ class MainWindow(QMainWindow):
 
     def __update_blocked_directions(self, blocked: Int16MultiArray):
         self.__blocked_directions = blocked.data
+        self.__lidar_seen_t = time.monotonic()
+
+    LIDAR_SILENT_S = 0.5    # no lidar/blocked this long = lidar_node not publishing
+
+    def __refresh_lidar_status(self):
+        """GUI thread. Green only when the node publishes and reports ok;
+        otherwise red, and the stale obstacle overlay is cleared."""
+        silent = (self.__lidar_seen_t is None
+                  or time.monotonic() - self.__lidar_seen_t > self.LIDAR_SILENT_S)
+        if silent:
+            state = ("lidar_node not publishing" if self.__lidar_status is None
+                     or self.__lidar_status == 'ok' else self.__lidar_status)
+        else:
+            state = self.__lidar_status or 'ok'
+        if state != 'ok':
+            self.__blocked_directions = None
+        if state == self.__lidar_label_state:
+            return
+        self.__lidar_label_state = state
+        text = {'ok': 'OK', 'connecting': 'Connecting...', 'reconnecting': 'Lost - reconnecting',
+                'sensor_lost': 'Sensor not measuring'}.get(state, state)
+        self.__lidar_status_value_label.setText(text)
+        self.__lidar_status_value_label.setStyleSheet(
+            "color: green;" if state == 'ok' else "color: red; font-weight: bold;")
 
     def __update_left_display(self, frame: np.ndarray):
         # 1) nothing to do if no frame

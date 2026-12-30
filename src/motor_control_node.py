@@ -2,7 +2,7 @@
 
 import rospy
 from sensor_msgs.msg import LaserScan
-from std_msgs.msg import Bool, Float32, Header
+from std_msgs.msg import Bool, Float32, Header, String as StringMsg
 from geometry_msgs.msg import Twist, TwistStamped, Vector3
 from abstract_node import AbstractNode
 from etc.MotorControl import *
@@ -37,6 +37,8 @@ class MotorControlNode(AbstractNode):
         
         rospy.Subscriber('fish_detection/state', TwistStamped, self.__handle_fish_direction, queue_size=1, tcp_nodelay=True)
         rospy.Subscriber('lidar/scans', LaserScan, self.__update_lidar, queue_size=1, tcp_nodelay=True)
+        rospy.Subscriber('lidar/status', StringMsg,
+                         lambda m: setattr(self, '_MotorControlNode__lidar_status', m.data), queue_size=1)
         rospy.Subscriber('motor_control/angle', Float32, self.__handle_angle, queue_size=1, tcp_nodelay=True)
         rospy.Subscriber('motor_control/vector',  Vector3,  self.__handle_vector, queue_size=1, tcp_nodelay=True)
         rospy.Subscriber('motor_control/twist',   Twist,    self.__handle_twist, queue_size=1, tcp_nodelay=True)
@@ -81,6 +83,8 @@ class MotorControlNode(AbstractNode):
 
         self.__scans = None
         self.__scan_stamp = None
+        self.__scan_arrival = None      # rospy.Time a scan message last arrived
+        self.__lidar_status = 'unknown' # from lidar/status (diagnostics only)
         self.__lidar_stale_s = float(g('/LIDAR_STALE_S', 0.03))
         # A late scan shorter than this stops the wheels for that tick only;
         # longer, the speed ramp restarts from 0 as after any stop.
@@ -526,6 +530,15 @@ class MotorControlNode(AbstractNode):
                 h_component * self.__speed, v_component * self.__speed
             )
 
+    def __lidar_problem(self):
+        '''Why the scan is old: the node stopped sending, or it sends but
+        the sensor isn't measuring.'''
+        if self.__scan_arrival is None:
+            return "no scan received yet - is lidar_node running?"
+        if (rospy.Time.now() - self.__scan_arrival).to_sec() > self.__lidar_stale_s:
+            return "lidar_node not publishing - check the node"
+        return f"sensor not measuring, status {self.__lidar_status} - check cable and spinning"
+
     def __lidar_age(self):
         '''Seconds since the newest scan (inf if none yet).'''
         if self.__scans is None or self.__scan_stamp is None:
@@ -549,7 +562,8 @@ class MotorControlNode(AbstractNode):
             # No current scan: no obstacle check is possible, so no translation.
             if h_component or v_component:
                 rospy.logwarn_throttle(2.0, "Motor control: no current LIDAR scan "
-                                       "- not driving (bypass the LIDAR to drive anyway).")
+                                       f"({self.__lidar_problem()}) - not driving "
+                                       "(bypass the LIDAR to drive anyway).")
             return 0.0, 0.0
         if h_component > 0 and self.__is_sector_blocked(range(-43, 43)):
             h_component = 0
@@ -665,6 +679,7 @@ class MotorControlNode(AbstractNode):
 
     def __update_lidar(self, scans: LaserScan):
         self.__scans = np.array(scans.ranges)
+        self.__scan_arrival = rospy.Time.now()
         stamp = scans.header.stamp
         # An unstamped message (old lidar_node) counts as received now.
         self.__scan_stamp = stamp if stamp.to_sec() > 0 else rospy.Time.now()

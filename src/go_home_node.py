@@ -306,6 +306,9 @@ class GoHomeNode(AbstractNode):
         self._prev_ranges = None
         self._fresh_t  = 0.0
         self._prev_stamp = 0.0
+        self._lidar_status = 'unknown'
+        rospy.Subscriber('lidar/status', StringMsg,
+                         lambda m: setattr(self, '_lidar_status', m.data), queue_size=1)
         self.STALE_S = float(rospy.get_param('/LIDAR_STALE_S_STATION', self.STALE_S))
         self._last_cmd = Twist()
         self._measuring = 0             # >0 while any phase needs measurements
@@ -887,7 +890,8 @@ class GoHomeNode(AbstractNode):
                         return PhaseResult(Status.NO_SCAN, residual,
                                            now - started)
                     rospy.logwarn_throttle(
-                        1.0, "[GoHome] %s: scan stale, holding", label)
+                        1.0, "[GoHome] %s: scan stale (lidar/status %s), holding",
+                        label, self._lidar_status)
                 else:
                     inside_since = None
                     self._publish(drive(m))

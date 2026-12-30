@@ -6,7 +6,7 @@ from abstract_node import AbstractNode
 from adafruit_rplidar import RPLidar, RPLidarException
 import numpy as np
 import threading
-from std_msgs.msg import Int16MultiArray
+from std_msgs.msg import Int16MultiArray, String
 
 # How the scan is kept: a rolling 360-degree buffer, one range per degree,
 # each overwritten when the sensor measures that angle (the head turns about
@@ -16,6 +16,15 @@ from std_msgs.msg import Int16MultiArray
 # Nothing is published before the first measurement (no placeholder ranges).
 PUBLISH_HZ = 100
 RECONNECT_WAIT_S = 1.0
+# lidar/status (latched, sent on change): what the node knows about the sensor.
+#   connecting    - start-up, no measurement yet
+#   ok            - measurements arriving
+#   sensor_lost   - connected, but no measurement for SENSOR_LOST_S
+#   reconnecting  - the connection failed; retrying every RECONNECT_WAIT_S
+# Diagnostic only: safety comes from the scan stamp (LIDAR_STALE_S). The
+# longer SENSOR_LOST_S keeps normal USB gaps from flickering the status.
+SENSOR_LOST_S = 0.2
+CONNECT_GRACE_S = 2.0    # after (re)connecting, wait this long for the first point
 
 
 class LIDARNode(AbstractNode):
@@ -23,6 +32,10 @@ class LIDARNode(AbstractNode):
         super().__init__('lidar', 'LIDAR')
         self.__lidar_pub = rospy.Publisher('lidar/scans', LaserScan, queue_size=1, tcp_nodelay=True)
         self.__blocked_pub = rospy.Publisher('lidar/blocked', Int16MultiArray, queue_size=1, tcp_nodelay=True)
+        self.__status_pub = rospy.Publisher('lidar/status', String, queue_size=1, latch=True)
+        self.__status = None
+        self.__connected = False
+        self.__connect_t = 0.0
 
         self.__lidar_offset = rospy.get_param('/LIDAR_OFFSET')
         self.__port = rospy.get_param('/LIDAR_PORT')
@@ -35,6 +48,7 @@ class LIDARNode(AbstractNode):
         self.__ranges = np.full(360, 15000.0)
         self.__last_meas = None         # rospy.Time of the newest measurement
         self.lidar = None
+        self.__set_status('connecting')
 
         self.scan_msg = LaserScan()
         self.scan_msg.header.frame_id = 'lidar'
@@ -46,6 +60,16 @@ class LIDARNode(AbstractNode):
         self._scan_thread.start()
 
         rospy.on_shutdown(self.__on_shutdown)
+
+    def __set_status(self, status):
+        if status == self.__status:
+            return
+        self.__status = status
+        self.__status_pub.publish(String(status))
+        if status == 'ok':
+            self.loginfo("LIDAR status: ok")
+        else:
+            self.logwarn(f"LIDAR status: {status}")
 
     def __connect(self):
         self.lidar = RPLidar(None, self.__port, baudrate=self.__baud, timeout=3)
@@ -71,6 +95,8 @@ class LIDARNode(AbstractNode):
             try:
                 if self.lidar is None:
                     self.__connect()
+                    self.__connect_t = rospy.Time.now().to_sec()
+                    self.__connected = True
                     if failures:
                         self.loginfo(f"LIDAR reconnected after {failures} attempt(s).")
                     failures = 0
@@ -87,6 +113,8 @@ class LIDARNode(AbstractNode):
                         self.__last_meas = rospy.Time.now()
             except Exception as e:
                 failures += 1
+                self.__connected = False
+                self.__set_status('reconnecting')
                 # First failure and then every 10th, so a missing sensor
                 # doesn't flood the log.
                 if failures == 1 or failures % 10 == 0:
@@ -103,6 +131,13 @@ class LIDARNode(AbstractNode):
             with self.__lock:
                 stamp = self.__last_meas
                 ranges = self.__ranges.copy()
+            if self.__connected:
+                now = rospy.Time.now()
+                fresh = stamp is not None and (now - stamp).to_sec() <= SENSOR_LOST_S
+                if fresh:
+                    self.__set_status('ok')
+                elif now.to_sec() - self.__connect_t > CONNECT_GRACE_S:
+                    self.__set_status('sensor_lost')
             if stamp is not None:
                 self.scan_msg.header.stamp = stamp
                 self.scan_msg.ranges = ranges
