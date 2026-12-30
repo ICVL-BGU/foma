@@ -1,0 +1,18 @@
+name: unit tests
+
+# Every push and pull request, on every branch.
+on: [push, pull_request]
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.8", "3.12"]   # 3.8 = ROS Noetic on the station and the Pi
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install -r test/requirements.txt
+      - run: python -m pytest -q test/

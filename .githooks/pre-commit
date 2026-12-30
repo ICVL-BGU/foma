@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Runs the unit tests before every commit; a failure stops the commit.
+# Install once per clone: scripts/install_git_hooks.sh
+# Skip once (not recommended): git commit --no-verify
+cd "$(git rev-parse --show-toplevel)" || exit 1
+if ! python3 -c "import pytest, numpy, h5py, cv2" 2>/dev/null; then
+    echo "pre-commit: unit tests NOT run (missing: pip3 install --user -r test/requirements.txt)"
+    exit 0
+fi
+echo "pre-commit: running unit tests..."
+if ! python3 -m pytest -q -x test/; then
+    echo "pre-commit: unit tests FAILED - commit stopped."
+    exit 1
+fi

@@ -1,0 +1,5 @@
+# Unit tests only (fake ROS, no robot needed)
+pytest
+numpy
+h5py
+opencv-python-headless

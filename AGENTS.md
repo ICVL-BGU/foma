@@ -1,5 +1,20 @@
 # Instructions for AI coding agents (Claude Code, Codex, Cursor, Copilot, …)
 
+## Unit tests before every commit
+
+`test/` holds unit tests that need no robot and no roscore:
+`test/unit/check_*.py` run nodes against a fake ROS (`test/unit/fakeros.py`),
+each in its own process; `test/test_*.py` are plain pytest files.
+
+- Run them before every commit: `scripts/run_unit_tests.sh` (or
+  `python3 -m pytest -q test/`). Never commit with a failing test.
+  `scripts/install_git_hooks.sh` makes git run them before each commit;
+  GitHub Actions runs them on every push (Python 3.8 and 3.12).
+- Every change adds or updates a unit test for what it changed. A bug fix
+  gets a test that fails without the fix.
+- Keep test code Python 3.8 compatible (ROS Noetic): no `ast.unparse`,
+  `match`, `str.removeprefix`, `X | Y` types.
+
 ## Live test scripts with every change
 
 FOMA can only really be tested in the room, on the robot. AI agents
@@ -25,8 +40,9 @@ Both scripts must:
    first that ROS is sourced, that `roscore` runs and that the needed
    nodes are up. If the nodes are down, offer to start them:
    `roslaunch foma station.launch` locally, and `foma.launch` on the Pi
-   over SSH. The Pi's SSH address comes from the `FOMA_PI_SSH`
-   environment variable or a prompt; never hard-code it.
+   over SSH. Use `scripts/foma_system.py` for this (it finds the Pi from
+   `PI_SSH_CANDIDATES`, syncs its commit and runs `catkin_make`). Never
+   put a password in a file.
 2. Never crash. Run each test in its own `try`, with a timeout. A failed
    ROS call, missing node, missing file or exception is a FAIL with the
    reason, and the next test still runs.
