@@ -317,7 +317,7 @@ class TestRun:
                                capture_output=True, text=True, timeout=5).stdout.strip()
             b = subprocess.run(["git", "-C", REPO, "rev-parse", "--abbrev-ref", "HEAD"],
                                capture_output=True, text=True, timeout=5).stdout.strip()
-            dirty = subprocess.run(["git", "-C", REPO, "status", "--porcelain", "-uno"],
+            dirty = subprocess.run(["git", "-C", REPO, "status", "--porcelain", "-uno", "--", ".", ":!*.pyc"],
                                    capture_output=True, text=True, timeout=5).stdout.strip()
             return f"{b} {c}{' (uncommitted changes)' if dirty else ''}"
         except Exception as e:

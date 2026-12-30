@@ -3,3 +3,5 @@ src/fov/src/PololuStepper/
 output/
 etc/ImageStitching/cameras/test/__pycache__/
 .pytest_cache/
+__pycache__/
+*.pyc

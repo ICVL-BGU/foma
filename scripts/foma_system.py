@@ -240,7 +240,7 @@ def station_version():
 
 def pi_version(pi):
     rc, out = ssh(pi, f"cd {PI_REPO} && git rev-parse --abbrev-ref HEAD && git rev-parse HEAD "
-                      f"&& git status --porcelain -uno | wc -l", timeout=15)
+                      f"&& git status --porcelain -uno -- . ':!*.pyc' | wc -l", timeout=15)
     parts = out.split()
     return tuple(parts[:3]) if rc == 0 and len(parts) >= 3 else None
 
@@ -260,7 +260,7 @@ def sync_pi(pi, yes=False):
     if int(dirty):
         warn("The Pi has uncommitted changes: not updating it. Sort that out by hand.")
         return False
-    if _git("status", "--porcelain", "-uno"):
+    if _git("status", "--porcelain", "-uno", "--", ".", ":!*.pyc"):
         warn("The station has uncommitted changes; the Pi can only get the committed version.")
     if not ask(f"Update the Pi to {branch} {commit[:7]}?", yes=yes):
         return False
@@ -476,8 +476,28 @@ def stop_everything(pi=None):
     time.sleep(3)
 
 
+def check_python_packages(yes=False):
+    """The station needs h5py to pack trials into HDF5 at session end."""
+    missing = []
+    for mod, pkg in (("h5py", "h5py"),):
+        if subprocess.run([sys.executable, "-c", f"import {mod}"],
+                          capture_output=True).returncode != 0:
+            missing.append(pkg)
+    if not missing:
+        return True
+    warn(f"Missing Python package(s): {', '.join(missing)} (trials will not be packed into HDF5).")
+    if ask(f"Install now with: pip3 install --user {' '.join(missing)}?", yes=yes):
+        r = subprocess.run([sys.executable, "-m", "pip", "install", "--user", *missing])
+        if r.returncode == 0:
+            say("Installed.", "ok")
+            return True
+        error("Install failed; HDF5 packing will not work until it is installed.")
+    return False
+
+
 def bring_up(yes=False, station=True):
     """Find Pi, sync, build, start everything. Returns (System, pi)."""
+    check_python_packages(yes=yes)
     pi = find_pi(yes=yes)
     if pi:
         sync_pi(pi, yes=yes)

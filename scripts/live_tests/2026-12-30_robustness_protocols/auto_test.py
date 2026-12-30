@@ -126,13 +126,27 @@ def t_versions():
 def t_clock():
     if not R.pi_ssh:
         raise L.Skip("no Pi SSH address")
-    offs = []
-    for _ in range(5):
-        t1 = time.time()
-        out = R.ssh("date +%s.%N", timeout=10)
-        t2 = time.time()
-        L.expect(out, "SSH date failed")
-        offs.append(float(out) - (t1 + t2) / 2)
+    # One SSH session, many short round trips: the SSH login time is not
+    # in the measurement. Use the samples with the shortest round trip.
+    import subprocess
+    p = subprocess.Popen(["ssh", "-o", "BatchMode=yes", R.pi_ssh,
+                          "while read x; do date +%s.%N; done"],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+    samples = []
+    try:
+        for _ in range(25):
+            t1 = time.time()
+            p.stdin.write("x\n")
+            p.stdin.flush()
+            out = p.stdout.readline().strip()
+            t2 = time.time()
+            L.expect(out, "SSH date failed")
+            samples.append((t2 - t1, float(out) - (t1 + t2) / 2))
+    finally:
+        p.kill()
+    samples.sort()
+    offs = [o for _, o in samples[:8]]
+    R.note(f"round trips {samples[0][0] * 1000:.0f}-{samples[7][0] * 1000:.0f} ms used")
     off = statistics.median(offs)
     L.expect(abs(off) < 0.05, f"Pi clock is {off * 1000:+.0f} ms off the station "
              f"(go_home allows {STALE_STATION * 1000:.0f} ms scan age): sync the clocks (chrony/NTP)")
@@ -204,8 +218,9 @@ def t_bypass():
         m = lst.wait_for(lambda m: m.data is True, 2.0, since=0)
         L.expect(m is not None, "lidar_bypassed did not become True")
     finally:
+        t_off = time.time()
         L.call("motor_control/bypass_lidar", SetBool, False)
-    m = lst.wait_for(lambda m: m.data is False, 2.0)
+    m = lst.wait_for(lambda m: m.data is False, 2.0, since=t_off - 0.05)
     lst.close()
     L.expect(m is not None, "lidar_bypassed did not go back to False")
     return "bypass on/off reported on motor_control/lidar_bypassed"
@@ -265,7 +280,7 @@ def t_speed_zero():
     t = time.time()
     drive((0, 1, 0), 1.0)
     bad = [mag(m) for _, m in speed_l.since(t) if mag(m) > 1e-6]
-    L.expect(not bad, f"speed 0 but output {max(bad):.3f} (heading hold must be off at 0)")
+    L.expect(not bad, f"speed 0 but output {max(bad, default=0):.3f} (heading hold must be off at 0)")
     return "speed 0: wheels output stayed 0 while commanding forward"
 
 
