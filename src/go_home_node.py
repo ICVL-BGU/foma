@@ -2101,7 +2101,10 @@ class GoHomeNode(AbstractNode):
                     rospy.spin()
                     return
             rate.sleep()
-        cv2.destroyWindow(self.VIZ_WINDOW)
+        try:
+            cv2.destroyWindow(self.VIZ_WINDOW)
+        except cv2.error:
+            pass                             # window never opened (no display)
 
 
 # ====================================================================

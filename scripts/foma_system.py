@@ -132,7 +132,52 @@ def port_open(host, port=22):
 
 
 def find_pi(yes=False):
-    """Return a user@host that logs in without a password, or None."""
+    """Return a user@host that logs in without a password, or None.
+    Also finds where the foma workspace is on the Pi (PI_WS, PI_REPO)."""
+    pi = _find_pi(yes)
+    if pi:
+        detect_pi_ws(pi)
+    return pi
+
+
+# Looks for a catkin workspace whose src/ holds the foma package.
+PI_WS_FIND = r"""
+for d in ~/ros_ws ~/catkin_ws ~/*_ws ~/*/ ; do
+  d=${d%/}; [ -f "$d/src/foma/launch/foma.launch" ] && { echo "WS $d"; exit 0; }
+done
+f=$(find ~ -maxdepth 5 -path '*/foma/launch/foma.launch' 2>/dev/null | head -1)
+[ -n "$f" ] && echo "REPO ${f%/launch/foma.launch}"
+"""
+
+
+def detect_pi_ws(pi):
+    global PI_WS, PI_REPO
+    try:
+        r = subprocess.run(["ssh", *SSH_OPTS, "-o", "BatchMode=yes", pi, "bash -s"],
+                           input=PI_WS_FIND, capture_output=True, text=True, timeout=30)
+        line = (r.stdout.strip().splitlines() or [""])[-1]
+    except Exception as e:
+        line = ""
+        warn(f"Could not search the Pi for the foma workspace: {e}")
+    if line.startswith("WS "):
+        PI_WS = line[3:].strip()
+        PI_REPO = PI_WS + "/src/foma"
+    elif line.startswith("REPO "):
+        PI_REPO = line[5:].strip()
+        PI_WS = os.path.dirname(os.path.dirname(PI_REPO))
+        warn(f"foma on the Pi is at {PI_REPO}, not inside a usual catkin workspace.")
+    else:
+        error("The foma package was not found on the Pi (no foma/launch/foma.launch "
+              "under its home folder). The robot cannot start.")
+        return False
+    say(f"Pi workspace: {PI_WS}")
+    rc, _ = ssh(pi, f"test -f {PI_WS}/devel/setup.bash", timeout=15)
+    if rc != 0:
+        warn(f"{PI_WS} is not built yet (no devel/setup.bash): it will be built now.")
+    return True
+
+
+def _find_pi(yes=False):
     env = os.environ.get("FOMA_PI_SSH", "").strip()
     cached = open(CACHE).read().strip() if os.path.exists(CACHE) else ""
     mine = local_ips()
@@ -263,6 +308,8 @@ def build(pi=None):
             ok = False
     if pi:
         rc, out = ssh(pi, BUILD_CHECK.format(repo=PI_REPO, ws=PI_WS), timeout=20)
+        if ssh(pi, f"test -f {PI_WS}/devel/setup.bash", timeout=15)[0] != 0:
+            out = (out + "\nSTALE devel/setup.bash").strip()
         if "STALE" in out:
             say("Pi: messages changed: running catkin_make (can take a few minutes)...")
             rc, out = ssh(pi, f"cd {PI_WS} && catkin_make", timeout=1800)
@@ -284,6 +331,8 @@ class System:
     def spawn(self, cmd, label):
         path = os.path.join(LOG_DIR, f"{self.stamp}_{label}.log")
         say(f"Starting {label} (output: {path})")
+        self.log_paths = getattr(self, "log_paths", {})
+        self.log_paths[label] = path
         p = subprocess.Popen(cmd, stdout=open(path, "w"), stderr=subprocess.STDOUT,
                              stdin=subprocess.DEVNULL, preexec_fn=os.setsid)
         self.procs.append(p)
@@ -329,7 +378,13 @@ class System:
         if self.wait_nodes(PI_NODES, 60):
             say("Robot nodes up.")
             return True
-        error("Robot nodes did not come up in 60 s: see the pi_foma_launch log.")
+        error("Robot nodes did not come up in 60 s. Last lines of the robot launch:")
+        try:
+            tail = open(self.log_paths.get("pi_foma_launch", "")).read().splitlines()[-8:]
+            for line in tail:
+                error("  " + re.sub(r"\x1b\[[0-9;]*m", "", line))
+        except Exception:
+            pass
         return False
 
     def start_station(self, wait_nodes=None):
@@ -409,6 +464,18 @@ def zip_logs(root=LOG_DIR):
         return None
 
 
+def stop_everything(pi=None):
+    """Stop any FOMA already running (station launch, roscore, robot nodes)."""
+    say("Stopping the FOMA that is already running...")
+    if pi:
+        ssh(pi, "pkill -INT -f 'roslaunch foma foma.launch'", timeout=15)
+    subprocess.run(["pkill", "-INT", "-f", "roslaunch foma station.launch"], check=False)
+    time.sleep(8)
+    subprocess.run(["pkill", "-INT", "-f", "roscore"], check=False)
+    subprocess.run(["pkill", "-INT", "-f", "rosmaster"], check=False)
+    time.sleep(3)
+
+
 def bring_up(yes=False, station=True):
     """Find Pi, sync, build, start everything. Returns (System, pi)."""
     pi = find_pi(yes=yes)
@@ -418,6 +485,16 @@ def bring_up(yes=False, station=True):
         warn("Build failed: starting anyway with what is built.")
     ensure_ros_env()
     s = System()
+    if station:
+        import rosgraph
+        if rosgraph.is_master_online() and "/gui_node" in s.nodes():
+            warn("FOMA is already running (a GUI is open). Starting it again would "
+                 "close that GUI and stop its recording.")
+            if ask("Stop the running FOMA and start fresh?", default=False, yes=False):
+                stop_everything(pi)
+            else:
+                do("Use the FOMA window that is already open, or close it first.")
+                sys.exit(1)
     if not s.master_up():
         error("roscore did not start.")
         return s, pi
