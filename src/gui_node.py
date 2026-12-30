@@ -2297,9 +2297,9 @@ class MainWindow(QMainWindow):
             self.__give_fish_control()      # nothing to move: no light flicker
             return
         self.__setup_running = True
-        self.__apply_lights("state")
         self.__log_event("setup_start", f"Trial {self.__current_trial} setup")
         self.__session_log("setup_start", f"trial={self.__current_trial}")
+        self.__apply_lights("state")        # logged after setup_start
         self.statusBar().showMessage("Setting up the trial (protocol)...", 10000)
         self.__reset_next_step()
 

@@ -66,6 +66,11 @@ def rot_done(w,status,req,ach):
 # no protocol: Reset moves nothing
 w,c=make(None); w._MainWindow__fish_started=False; w._MainWindow__start_setup(); assert not [x for x in c if x[0] in('home','goto','rot')]
 print("no protocol: Reset doesn't move the robot")
+# setup_start is logged before the setup lights (operator test checks order)
+w,c=make(proto('center')); w._MainWindow__fish_started=False; w._MainWindow__start_setup()
+ev=[x[1] for x in c if x[0]=='event']
+assert 'setup_start' in ev and ('light_control' not in ev or ev.index('setup_start')<ev.index('light_control')), ev
+print("setup_start logged before setup lights")
 # center then rotate cw 2 quarters, sequential
 w,c=make(proto('center',dict(steps='quarter',direction='cw',num_rotations=2)))
 w._MainWindow__fish_started=False; w._MainWindow__start_setup()

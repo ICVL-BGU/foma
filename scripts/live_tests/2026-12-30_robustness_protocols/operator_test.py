@@ -231,7 +231,13 @@ def start_long_turn():
     L.expect(r.result, "the turn was refused: " +
              str([m.data for _, m in rot_res.since(t - 0.5)]))
     a = rot_act.wait_for(lambda m: m.data is True, 3, since=t)
-    L.expect(a is not None, "rotate/active never became True")
+    time.sleep(0.6)
+    early = [m.data for _, m in rot_res.since(t) if "achieved" in m.data]
+    if early and early[0].startswith("blocked"):
+        # The turn's own safety check: too close to a wall to turn in place.
+        raise L.Skip(f"turn refused by its wall check ({early[0]}): move the robot "
+                     "to open space (about 0.5 m from walls) and run this step again")
+    L.expect(a is not None and not early, f"the turn did not start: {early}")
     return t
 
 
@@ -247,8 +253,8 @@ def turn_cancelled(t, timeout=30):
 
 
 def t_pause_cancels_turn():
-    Step("The robot will turn in place (4 quarter turns). As soon as it turns, "
-         "press Pause in the GUI.")
+    Step("The robot will turn in place (4 quarter turns). It needs open space: "
+         "about 0.5 m from every wall. As soon as it turns, press Pause in the GUI.")
     Step.wait_enter("Press Enter to start the turn (or s to skip):")
     t = start_long_turn()
     R.say("    -> press Pause now")
