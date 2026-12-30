@@ -5,8 +5,9 @@ on: [push, pull_request]
 
 jobs:
   unit-tests:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04   # still has Python 3.8 builds
     strategy:
+      fail-fast: false
       matrix:
         python: ["3.8", "3.12"]   # 3.8 = ROS Noetic on the station and the Pi
     steps:
