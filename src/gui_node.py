@@ -119,10 +119,6 @@ class MainWindow(QMainWindow):
         rospy.Subscriber('go_home/result', StringMsg,
                          lambda m: self.go_home_result_signal.emit(str(m.data)), queue_size=5)
 
-        # Push the initial camera rotation once the camera node has had time to
-        # subscribe, so the recorded video starts at the configured alignment.
-        QTimer.singleShot(2000, self.__publish_camera_rotation)
-
         # Latest-frame refs; written by ROS subscriber threads, read by the
         # display timer on the GUI thread. ndarray ref assignment is atomic
         # under the GIL, so no lock is needed.
@@ -247,15 +243,6 @@ class MainWindow(QMainWindow):
         self.__reset_step_running = None    # 'return' | 'rotate' | None
         self.__active_protocol_path = None
 
-        # Camera-to-room alignment (deg CW), baked into the recorded foma_video
-        # by video_camera_node. Two summed parts:
-        #   __cam_align_offset  = manual mounting offset (operator "Align" control)
-        #   __cam_heading       = cumulative COMMANDED body rotation (reset spins),
-        #                         so the video counter-rotates to stay room-aligned.
-        # Manual drift-correction fixes are intentionally NOT tracked here.
-        self.__cam_align_offset = float(rospy.get_param('/FOMA_VIDEO_ROTATION_DEG', 90.0))
-        self.__cam_heading = 0.0
-        self.__video_turn_sign = -1.0 if float(rospy.get_param('/FOMA_VIDEO_TURN_SIGN', -1)) < 0 else 1.0
 
 
         # Trial timer
@@ -306,7 +293,6 @@ class MainWindow(QMainWindow):
         self.__BL_layout.addWidget(self.__heading_hold_button, 1, 6, alignment=Qt.AlignCenter)
         self.__BL_layout.addWidget(self.__protocol_button, 0, 7, alignment=Qt.AlignCenter)
         self.__BL_layout.addWidget(self.__protocol_name_label, 1, 7, alignment=Qt.AlignCenter)
-        self.__BL_layout.addWidget(self.__align_group, 0, 8, 2, 1, alignment=Qt.AlignCenter)
 
         self.__BL_widget = QFrame()
         self.__BL_widget.setFrameStyle(QFrame.Shape.Box | QFrame.Shadow.Raised)
@@ -527,23 +513,6 @@ class MainWindow(QMainWindow):
         self.__protocol_name_label = QLabel("Protocol: (none)")
         self.__protocol_name_label.setAlignment(Qt.AlignHCenter)
 
-        # Manual camera-align control: nudges the mounting offset by 90 deg CW.
-        # Baked into the recorded foma_video via fish_camera/set_rotation.
-        self.__align_ccw_button = QPushButton("⟲ Align")
-        self.__align_ccw_button.setMaximumHeight(50)
-        self.__align_ccw_button.setToolTip("Rotate FOMA camera 90° CCW (recorded video)")
-        self.__align_ccw_button.clicked.connect(lambda: self.__nudge_camera_align(-90))
-
-        self.__align_cw_button = QPushButton("Align ⟳")
-        self.__align_cw_button.setMaximumHeight(50)
-        self.__align_cw_button.setToolTip("Rotate FOMA camera 90° CW (recorded video)")
-        self.__align_cw_button.clicked.connect(lambda: self.__nudge_camera_align(90))
-
-        align_layout = QHBoxLayout()
-        align_layout.addWidget(self.__align_ccw_button)
-        align_layout.addWidget(self.__align_cw_button)
-        self.__align_group = QGroupBox("Camera Align")
-        self.__align_group.setLayout(align_layout)
 
     def __init_data_widgets(self):
         # Subject ID label init
@@ -656,9 +625,6 @@ class MainWindow(QMainWindow):
         rospy.Subscriber("control/mode", StringMsg,
                          lambda m: setattr(self, '_MainWindow__control_mode', m.data))
         self.__event_pub = rospy.Publisher('trial_events', TrialEvent, queue_size=100)
-        # Live camera rotation (deg CW) -> video_camera_node bakes it into the
-        # published/recorded foma_video so the disk video is room-aligned.
-        self.__cam_rotation_pub = rospy.Publisher('fish_camera/set_rotation', Float32, queue_size=1, latch=True)
 
         # Writer services - one for each writer node
         self.__writer_services = [
@@ -901,14 +867,10 @@ class MainWindow(QMainWindow):
         # foma/Float's response has no message field, hence rotate/result.
         if text in ("", "idle"):
             return
-        # "<status>: <req> deg requested, <ach> achieved ...": the recorded
-        # fish video counter-rotates by what the body really turned
-        # (rotation sign: + = CCW, as quarter turns).
+        # "<status>: <req> deg requested, <ach> achieved ...": a protocol
+        # reset continues (or stops, if the turn was cancelled).
         m = re.match(r"(\w+): ([-+\d.]+) deg requested, ([-+\d.]+) achieved", text)
         if m:
-            achieved = float(m.group(3))
-            if abs(achieved) > 1.0:
-                self.__track_commanded_rotation(-achieved)
             if m.group(1) == "cancelled":
                 self.__cancel_reset_sequence("rotation cancelled")
             else:
@@ -1521,6 +1483,10 @@ class MainWindow(QMainWindow):
         # 1) nothing to do if no frame
         if frame is None:
             return
+        # Draw on a copy: the display refreshes at 25 Hz, the camera sends
+        # 20 frames/s, so the same image is shown more than once. Drawing on
+        # the original stacked the overlays (two arrows in two directions).
+        frame = frame.copy()
 
         h, w, ch = frame.shape
         
@@ -1666,6 +1632,9 @@ class MainWindow(QMainWindow):
     def __update_right_display(self, frame: np.ndarray):
         """Update room camera / trajectory map. GLImageWidget handles GPU
         blit + scale; we just hand it the latest frame."""
+        if frame is None:
+            return
+        frame = frame.copy()     # same image may be shown twice: never draw on it
         if self.__room_camera_display_rb.isChecked() and frame is not None:
             if self.__foma_img_location is not None:
                 cx = int(self.__foma_img_location.x)
@@ -1889,32 +1858,6 @@ class MainWindow(QMainWindow):
         trial_count = max(trial_nums) if trial_nums else 0
 
         return latest_path, subject_id, trial_count
-
-    # ---------------------- camera alignment / rotation --------------------
-    def __publish_camera_rotation(self):
-        """Push the current total rotation (manual offset + commanded heading)
-        to video_camera_node so the recorded foma_video stays room-aligned."""
-        total = (self.__cam_align_offset + self.__cam_heading) % 360
-        try:
-            self.__cam_rotation_pub.publish(Float32(total))
-        except Exception as e:
-            self.logwarn(f"Failed publishing camera rotation: {e}")
-        return total
-
-    def __nudge_camera_align(self, delta_deg):
-        """Operator manual mounting-offset adjustment (±90)."""
-        self.__cam_align_offset = (self.__cam_align_offset + delta_deg) % 360
-        total = self.__publish_camera_rotation()
-        self.__log_event("camera_align", f"Manual align offset -> {self.__cam_align_offset:.0f} deg (total {total:.0f})")
-        self.__session_log("camera_align", f"offset={self.__cam_align_offset:.0f} total={total:.0f}")
-
-    def __track_commanded_rotation(self, delta_deg):
-        """Record a deliberate body rotation so the video counter-rotates to keep
-        room alignment. delta_deg > 0 == CW body turn."""
-        # Which way the picture must turn depends on whether the camera looks
-        # down at the tank or up through it (mirrored): FOMA_VIDEO_TURN_SIGN.
-        self.__cam_heading = (self.__cam_heading + self.__video_turn_sign * delta_deg) % 360
-        self.__publish_camera_rotation()
 
     # ---------------------- protocol management ----------------------------
     def __session_log(self, event_type, details=""):
