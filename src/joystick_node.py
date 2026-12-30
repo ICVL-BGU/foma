@@ -164,8 +164,11 @@ class JoystickNode(AbstractNode):
             try:
                 self.stop_motion()  # stop before switching modes
                 if self.go_home_active:
-                    self.go_home_srv(False)  # disable go home if active
-                if self.mode != "joystick":
+                    # X stops Go Home and leaves the robot with the joystick,
+                    # also if the joystick already had control.
+                    self.go_home_srv(False)
+                    self.take_control()      # no-op if already in joystick mode
+                elif self.mode != "joystick":
                     self.take_control()
                 else:
                     self.release_control()

@@ -460,8 +460,10 @@ class MotorControlNode(AbstractNode):
             direction folded to [-45, 45), so the target is always the
             nearest room axis.
         '''
+        # Scaled by speed: at speed 0 (Pause) the wheels must not turn, and
+        # an unscaled ramp-down would still have mixed in a correction.
         if not self.__hold_enabled or self.__scans is None \
-                or math.hypot(h_component, v_component) < 0.05:
+                or math.hypot(h_component, v_component) * abs(self.__speed) < 0.05:
             self.__release_hold()       # a stop re-arms a tripped hold
             return None
         if self.__hold.tripped:
