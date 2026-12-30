@@ -23,14 +23,20 @@ class RPLidar:
     def stop(s): pass
     def start(s): pass
     def stop_motor(s): pass
+    def reset(s): mode['resets']=mode.get('resets',0)+1
     def disconnect(s): pass
     def iter_measurements(s):
-        n=0
+        n=0; quiet=0
         while True:
             n+=1
             if mode['crash_after'] and n>mode['crash_after']:
                 mode['crash_after']=None; raise RPLidarException("Descriptor length mismatch")
-            if mode['meas']==0: time.sleep(0.01); continue
+            if mode['meas']==0:
+                # the real driver raises when a read times out (timeout=3)
+                time.sleep(0.01); quiet+=1
+                if quiet>150: raise RPLidarException("read timeout")
+                continue
+            quiet=0
             time.sleep(0.002); yield (0,15,n%360,1000.0)
 sys.modules['adafruit_rplidar']=types.SimpleNamespace(RPLidar=RPLidar,RPLidarException=RPLidarException)
 sys.modules['std_msgs']=types.ModuleType('std_msgs')
@@ -42,7 +48,7 @@ class LS:
 sys.modules['sensor_msgs.msg'].LaserScan=LS
 sys.path.insert(0,SRC)
 import lidar_node
-lidar_node.RECONNECT_WAIT_S=0.05; lidar_node.CONNECT_GRACE_S=0.3
+lidar_node.RECONNECT_WAIT_S=0.05; lidar_node.CONNECT_GRACE_S=0.3; lidar_node.LOST_RESET_S=1.0
 n=lidar_node.LIDARNode()
 pub=n._LIDARNode__lidar_pub
 sp=n._LIDARNode__status_pub
@@ -70,4 +76,17 @@ mode['meas']=1; mode['crash_after']=5; time.sleep(0.4)
 assert len(pub.msgs)>k2+10
 assert statuses()[-3:]==['reconnecting','ok'][-2:] or statuses()[-1]=='ok', statuses()
 print("reconnected after a read error; status sequence", statuses())
+# service lidar/reconnect: reset command sent, status reconnecting then ok
+time.sleep(0.2); r0=mode.get('resets',0); k3=len(sp.msgs)
+resp=n.reconnect(None); assert resp.success
+time.sleep(0.5)
+after=[m.data for m in sp.msgs[k3:]]
+assert 'reconnecting' in after and after[-1]=='ok', after
+assert mode.get('resets',0)==r0+1, mode
+print("reconnect service: sensor reset, status", after)
+# silent longer than LOST_RESET_S: node resets the sensor by itself
+r1=mode['resets']; mode['meas']=0; time.sleep(2.5)
+assert mode['resets']>r1, "no automatic reset when the sensor stayed silent"
+mode['meas']=1; time.sleep(0.5); assert statuses()[-1]=='ok', statuses()
+print("silent sensor: automatic reset, then ok again")
 stop[0]=True

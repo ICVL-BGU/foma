@@ -591,6 +591,47 @@ def t_lights():
     return "off and on accepted (check by eye that they really changed)"
 
 
+def t_lights_reconnect():
+    if not lights_ok:
+        raise L.Skip("lights not allowed (answered no)")
+    try:
+        r = L.call("light_dimmer/reconnect", Trigger, timeout=3)
+    except Exception:
+        raise L.Skip("no light_dimmer/reconnect service: station code too old")
+    L.expect(r.success, f"reopen failed: {r.message}")
+    time.sleep(0.5)
+    r0 = L.call("light_dimmer/change", Float, 0.0)
+    time.sleep(2.0)
+    r1 = L.call("light_dimmer/change", Float, 255.0)
+    L.expect(r0.result and r1.result, f"after reopen: off={r0.result} on={r1.result}")
+    return "port reopened (Arduino rebooted), off and on accepted (check by eye)"
+
+
+def t_lidar_reconnect():
+    st = L.Listener("lidar/status", StringMsg)
+    t0 = time.time()
+    try:
+        r = L.call("lidar/reconnect", Trigger, timeout=3)
+    except Exception:
+        st.close()
+        raise L.Skip("no lidar/reconnect service: Pi code too old")
+    try:
+        L.expect(r.success, f"refused: {r.message}")
+        down = st.wait_for(lambda m: m.data == "reconnecting", 5.0, since=t0)
+        L.expect(down is not None, "status never went to 'reconnecting'")
+        t1 = time.time()
+        up = st.wait_for(lambda m: m.data == "ok", 20.0, since=t1)
+        L.expect(up is not None, "status not back to 'ok' within 20 s after the reset")
+        took = time.time() - t0
+    finally:
+        st.close()
+    _, items = L.rate("lidar/scans", LaserScan, 2.0)
+    L.expect(items, "no scans after the reset")
+    age = statistics.median(a - m.header.stamp.to_sec() for a, m in items)
+    L.expect(age < STALE_STATION, f"scans stale after reset: median age {age * 1000:.0f} ms")
+    return f"reset and reopened, ok again after {took:.1f} s, scan age {age * 1000:.0f} ms"
+
+
 # ------------------------------------------------------------------ run
 tests = [
     ("setup: parameters", t_params, 10),
@@ -623,6 +664,8 @@ tests = [
     ("feeder: two feeds queued", t_feeder_queue, 90),
     ("feeder: busy while emptying", t_feeder_empty_refuses, 60),
     ("lights: off/on", t_lights, 15),
+    ("lights: port reopen then off/on", t_lights_reconnect, 20),
+    ("lidar: reset + reconnect", t_lidar_reconnect, 40),
 ]
 
 R.plan(tests)

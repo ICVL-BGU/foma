@@ -7,6 +7,7 @@ from adafruit_rplidar import RPLidar, RPLidarException
 import numpy as np
 import threading
 from std_msgs.msg import Int16MultiArray, String
+from std_srvs.srv import Trigger, TriggerResponse
 
 # How the scan is kept: a rolling 360-degree buffer, one range per degree,
 # each overwritten when the sensor measures that angle (the head turns about
@@ -25,6 +26,13 @@ RECONNECT_WAIT_S = 1.0
 # longer SENSOR_LOST_S keeps normal USB gaps from flickering the status.
 SENSOR_LOST_S = 0.2
 CONNECT_GRACE_S = 2.0    # after (re)connecting, wait this long for the first point
+# Connected but no measurement for this long: reset the sensor (reset command,
+# close and reopen the port), as if the service lidar/reconnect was called.
+LOST_RESET_S = 2.0
+
+
+class ReconnectRequested(Exception):
+    pass
 
 
 class LIDARNode(AbstractNode):
@@ -44,6 +52,7 @@ class LIDARNode(AbstractNode):
         self.__safety_distance_vector = safety_distance / np.cos(np.abs(np.arange(-45, 45) * np.pi / 180))
 
         self.__stop_event = threading.Event()
+        self.__reconnect_event = threading.Event()
         self.__lock = threading.Lock()
         self.__ranges = np.full(360, 15000.0)
         self.__last_meas = None         # rospy.Time of the newest measurement
@@ -59,7 +68,15 @@ class LIDARNode(AbstractNode):
         self._scan_thread = threading.Thread(target=self._scan_loop, daemon=True)
         self._scan_thread.start()
 
+        rospy.Service('lidar/reconnect', Trigger, self.reconnect)
         rospy.on_shutdown(self.__on_shutdown)
+
+    def reconnect(self, _req=None):
+        """Service lidar/reconnect: reset the sensor and reopen the port.
+        The scan thread does it; status goes reconnecting, then ok."""
+        self.logwarn("LIDAR reconnect requested.")
+        self.__reconnect_event.set()
+        return TriggerResponse(success=True, message="reconnect started; watch lidar/status")
 
     def __set_status(self, status):
         if status == self.__status:
@@ -77,11 +94,14 @@ class LIDARNode(AbstractNode):
         rospy.sleep(0.1)
         self.lidar.start()
 
-    def __disconnect(self):
+    def __disconnect(self, reset=False):
+        """Close the port. reset=True first sends the sensor its reset
+        command, which reboots the LIDAR chip."""
         lidar, self.lidar = self.lidar, None
         if lidar is None:
             return
-        for step in (lidar.stop, lidar.stop_motor, lidar.disconnect):
+        steps = (lidar.stop, lidar.reset) if reset else (lidar.stop,)
+        for step in steps + (lidar.stop_motor, lidar.disconnect):
             try:
                 step()
             except Exception:
@@ -103,6 +123,8 @@ class LIDARNode(AbstractNode):
                 for _, quality, angle, distance in self.lidar.iter_measurements():
                     if self.__stop_event.is_set():
                         break
+                    if self.__reconnect_event.is_set():
+                        raise ReconnectRequested("reconnect requested")
                     # Every measurement proves the sensor is alive, also one
                     # with no return (open doorway, glass): the stamp moves on.
                     # Only valid points change the ranges.
@@ -111,7 +133,15 @@ class LIDARNode(AbstractNode):
                             idx = 359 - round(angle + self.__lidar_offset) % 360
                             self.__ranges[idx] = distance
                         self.__last_meas = rospy.Time.now()
+            except ReconnectRequested:
+                self.__reconnect_event.clear()
+                self.__connected = False
+                self.__set_status('reconnecting')
+                self.logwarn("LIDAR: resetting the sensor and reopening the port.")
+                self.__disconnect(reset=True)
+                self.__stop_event.wait(RECONNECT_WAIT_S)
             except Exception as e:
+                self.__reconnect_event.clear()
                 failures += 1
                 self.__connected = False
                 self.__set_status('reconnecting')
@@ -121,7 +151,7 @@ class LIDARNode(AbstractNode):
                     self.logerr(f"LIDAR not working ({e}); reconnecting "
                                 f"(attempt {failures}). Robot will not translate "
                                 f"unless the LIDAR is bypassed.")
-                self.__disconnect()
+                self.__disconnect(reset=True)
                 self.__stop_event.wait(RECONNECT_WAIT_S)
 
     def run(self):
@@ -138,6 +168,11 @@ class LIDARNode(AbstractNode):
                     self.__set_status('ok')
                 elif now.to_sec() - self.__connect_t > CONNECT_GRACE_S:
                     self.__set_status('sensor_lost')
+                    last = stamp.to_sec() if stamp is not None else self.__connect_t
+                    since = now.to_sec() - max(last, self.__connect_t)
+                    if since > LOST_RESET_S and not self.__reconnect_event.is_set():
+                        self.logwarn(f"LIDAR silent for {since:.1f} s; resetting it.")
+                        self.__reconnect_event.set()
             if stamp is not None:
                 self.scan_msg.header.stamp = stamp
                 self.scan_msg.ranges = ranges
