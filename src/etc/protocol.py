@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Experiment protocol: a small JSON document describing what happens on
-trial reset (return position, robot rotation, lights). Stored one-per-file
-under PROTOCOL_DIR so operators can load / create / tweak / save them from the
-GUI.
+"""Experiment protocol: a small JSON document describing how each trial is
+set up when it starts (lights during setup, start position, robot rotation,
+lights for the fish). Stored one-per-file under PROTOCOL_DIR so operators can
+load / create / tweak / save them from the GUI.
 
-Camera alignment is deliberately NOT part of a protocol: it is a runtime
-concern (manual mounting offset + auto heading compensation) handled by the
-GUI/camera node, not something you fix per experiment.
+The setup lives under the "reset" key so protocol files saved before the
+setup moved from Reset to Start still load.
 
 This module is pure Python (no ROS/Qt) so it can be unit-tested and reused.
 """
@@ -41,8 +40,11 @@ def default_protocol():
         "trial": {
             "cap_seconds": 600,
         },
+        # Trial setup, run at Start (and by Reset for the next trial):
+        # lights "state", drive to return_to, rotate, lights "trial_state",
+        # then the fish gets control.
         "reset": {
-            # manual = Reset doesn't move the robot (as before protocols).
+            # manual = the robot stays where the operator left it.
             "return_to": "manual",          # center | manual | random | custom
             "custom_xy": [0.5, 0.5],        # only meaningful when return_to == custom
             "rotate": {
@@ -52,7 +54,8 @@ def default_protocol():
                 "num_rotations": 1,         # positive int, or "random"
             },
             "lights": {
-                "state": "off",             # off | on | dim
+                "state": "off",             # during setup: off | on | dim
+                "trial_state": "on",        # when the fish drives: off | on | dim
                 "dim_level": 0.5,           # 0..1, only meaningful when state == dim
             },
         },
@@ -106,12 +109,13 @@ def validate(protocol):
     if not isinstance(lights, dict):
         errs.append("reset.lights must be an object")
     else:
-        if lights.get("state") not in LIGHTS_STATE_CHOICES:
-            errs.append(f"reset.lights.state must be one of {LIGHTS_STATE_CHOICES}")
-        if lights.get("state") == "dim":
+        for key in ("state", "trial_state"):
+            if lights.get(key) not in LIGHTS_STATE_CHOICES:
+                errs.append(f"reset.lights.{key} must be one of {LIGHTS_STATE_CHOICES}")
+        if "dim" in (lights.get("state"), lights.get("trial_state")):
             lvl = lights.get("dim_level")
             if not isinstance(lvl, (int, float)) or not (0.0 <= lvl <= 1.0):
-                errs.append("reset.lights.dim_level must be a float in [0, 1] when state == dim")
+                errs.append("reset.lights.dim_level must be a float in [0, 1] when a state is dim")
 
     return errs
 

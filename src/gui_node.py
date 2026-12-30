@@ -239,8 +239,14 @@ class MainWindow(QMainWindow):
         # True once a feed ended the fish's control in this trial: nothing
         # hands the drive back to the fish until the next trial starts.
         self.__fish_done = False
-        self.__reset_steps = []             # protocol reset: pending steps
+        self.__reset_steps = []             # protocol setup: pending steps
         self.__reset_step_running = None    # 'return' | 'rotate' | None
+        # Trial setup (lights, drive, rotate) runs at the start of each trial;
+        # the fish drives only after it finished (__fish_started).
+        self.__setup_running = False
+        self.__fish_started = False
+        # Time-up popup: no Snooze within this many seconds applies Reset.
+        self.__trial_up_auto_reset_s = int(rospy.get_param('/TRIAL_UP_AUTO_RESET_S', 30))
         self.__active_protocol_path = None
 
 
@@ -667,7 +673,7 @@ class MainWindow(QMainWindow):
         self.__manual_control_window.setWindowModality(Qt.ApplicationModal)
 
         def on_close(event):
-            if self.__ongoing_trial and not self.__fish_done:
+            if self.__fish_may_drive():
                 self.__motor_set_mode("trial")
                 self.__control_mode_pub.publish(StringMsg("trial"))
             else:
@@ -1128,7 +1134,7 @@ class MainWindow(QMainWindow):
         """A feed while the fish drives = the fish reached its target: the
         trial's goal is done, so the program takes the drive back. Only when
         the fish has it (not the joystick, manual window, Go To/Home)."""
-        fish_drives = (self.__ongoing_trial and not self.__fish_done
+        fish_drives = (self.__fish_may_drive()
                        and self.__control_mode in (None, "trial")
                        and self.__manual_control_window is None
                        and not self.__go_home_active and not self.__goto_in_trial
@@ -1145,13 +1151,17 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Fed: target reached - the fish no longer drives. "
                                      "Press Reset to finish the trial.", 15000)
 
+    def __fish_may_drive(self):
+        """The fish has the drive: trial running, setup finished, not fed."""
+        return self.__ongoing_trial and self.__fish_started and not self.__fish_done
+
     def __return_drive_to_fish(self):
         """After a Go To in a trial, give the fish the drive back, unless the
         trial was paused or reset, or the controller took over meanwhile."""
         if not self.__goto_in_trial:
             return
         self.__goto_in_trial = False
-        if self.__ongoing_trial and self.__control_mode != "joystick" and not self.__fish_done:
+        if self.__fish_may_drive() and self.__control_mode != "joystick":
             self.__motor_set_mode("trial")
             self.__log_event("go_to_end", "fish drives again")
 
@@ -1297,12 +1307,34 @@ class MainWindow(QMainWindow):
         box = QMessageBox(self)
         box.setWindowTitle("Trial Time Up")
         box.setIcon(QMessageBox.Warning)
-        box.setText("Trial time is up.\nThe trial and timer keep running until you choose.")
+        left = [self.__trial_up_auto_reset_s]
+
+        def text():
+            return (f"Trial time is up.\nReset in {left[0]} s unless you press Snooze."
+                    "\n(Reset ends this trial and sets up the next one.)")
+        box.setText(text())
         reset_btn = box.addButton("Reset", QMessageBox.AcceptRole)
         snooze_btn = box.addButton("Snooze +1 min", QMessageBox.RejectRole)
         box.setWindowModality(Qt.NonModal)
+        countdown = QTimer(box)
+
+        def tick():
+            left[0] -= 1
+            if left[0] > 0:
+                box.setText(text())
+                return
+            countdown.stop()
+            if self.__trial_popup is box:
+                self.__trial_popup = None
+                box.close()
+                self.__log_event("trial_time_up_reset",
+                                 "No Snooze: trial reset automatically")
+                self.__on_reset_click()
+        countdown.timeout.connect(tick)
+        countdown.start(1000)
 
         def handle(btn):
+            countdown.stop()
             self.__trial_popup = None
             if btn == reset_btn:
                 self.__log_event("trial_time_up_reset", "Operator reset trial from cap dialog")
@@ -1991,7 +2023,7 @@ class MainWindow(QMainWindow):
 
         return_combo = QComboBox(); return_combo.addItems(protocol_mod.RETURN_TO_CHOICES)
         return_combo.setCurrentText(base["reset"]["return_to"])
-        form.addRow("Return to", return_combo)
+        form.addRow("Start position", return_combo)
 
         cx_spin = QDoubleSpinBox(); cx_spin.setRange(0.0, 1.0); cx_spin.setSingleStep(0.01)
         cy_spin = QDoubleSpinBox(); cy_spin.setRange(0.0, 1.0); cy_spin.setSingleStep(0.01)
@@ -2002,7 +2034,7 @@ class MainWindow(QMainWindow):
         form.addRow("Custom x,y", custom_w)
 
         rot = base["reset"]["rotate"]
-        rot_enable = QCheckBox("Rotate on reset"); rot_enable.setChecked(bool(rot["enabled"]))
+        rot_enable = QCheckBox("Rotate before the trial"); rot_enable.setChecked(bool(rot["enabled"]))
         form.addRow(rot_enable)
         steps_combo = QComboBox(); steps_combo.addItems(protocol_mod.ROTATE_STEPS_CHOICES)
         steps_combo.setCurrentText(rot["steps"])
@@ -2020,7 +2052,10 @@ class MainWindow(QMainWindow):
         lights = base["reset"]["lights"]
         lights_combo = QComboBox(); lights_combo.addItems(protocol_mod.LIGHTS_STATE_CHOICES)
         lights_combo.setCurrentText(lights["state"])
-        form.addRow("Lights on reset", lights_combo)
+        form.addRow("Lights during setup", lights_combo)
+        trial_lights_combo = QComboBox(); trial_lights_combo.addItems(protocol_mod.LIGHTS_STATE_CHOICES)
+        trial_lights_combo.setCurrentText(lights["trial_state"])
+        form.addRow("Lights for the fish", trial_lights_combo)
         dim_spin = QDoubleSpinBox(); dim_spin.setRange(0.0, 1.0); dim_spin.setSingleStep(0.05)
         dim_spin.setValue(float(lights["dim_level"]))
         form.addRow("Dim level (0-1)", dim_spin)
@@ -2046,6 +2081,7 @@ class MainWindow(QMainWindow):
                     },
                     "lights": {
                         "state": lights_combo.currentText(),
+                        "trial_state": trial_lights_combo.currentText(),
                         "dim_level": dim_spin.value(),
                     },
                 },
@@ -2204,10 +2240,15 @@ class MainWindow(QMainWindow):
         else:
             # Cancelled
             return
-        
-        self.__control_mode_pub.publish(StringMsg("trial"))
-        
-        # Increment trial number
+
+        self.__begin_trial()
+
+    def __begin_trial(self):
+        """Open the trial folder, start recording, then run the protocol
+        setup; the fish gets control when the setup has finished."""
+        self.__motor_set_mode("idle")
+        self.__control_mode_pub.publish(StringMsg("idle"))
+
         trial_folder = os.path.join(self.__session_folder, f"trial_{self.__current_trial}")
         self.__trial_folder = trial_folder
 
@@ -2230,6 +2271,7 @@ class MainWindow(QMainWindow):
                 self.logwarn(f"Failed disabling go_home: {e}")
 
         self.__fish_done = False            # new trial: the fish drives again
+        self.__fish_started = False
         self.__ongoing_trial = True
         
         # Call all writer services with trial folder path
@@ -2242,17 +2284,42 @@ class MainWindow(QMainWindow):
         # Now that event_writer is subscribed, log the trial-start event
         self.__log_event("trial_start", f"Trial {self.__current_trial} started")
 
-        # Start trial timer
         self.__trial_cap_seconds = self.__trial_cap_default
         self.__trial_cap_reached = False
-        self.__trial_start_time = time.time()
         self.__trial_timer_value_label.setText("00:00")
-        self.__trial_timer.start(1000)
 
-        self.__log_event("light_control", f"Brightness set to 255/255")
-        self.__lights_slider.setValue(self.__lights_slider.maximum())
+        self.__start_setup()
+
+    def __start_setup(self):
+        """Protocol setup: lights 'state', return, rotate; then the fish."""
+        self.__start_reset_sequence()
+        if not self.__reset_steps:
+            self.__give_fish_control()      # nothing to move: no light flicker
+            return
+        self.__setup_running = True
+        self.__apply_lights("state")
+        self.__log_event("setup_start", f"Trial {self.__current_trial} setup")
+        self.__session_log("setup_start", f"trial={self.__current_trial}")
+        self.statusBar().showMessage("Setting up the trial (protocol)...", 10000)
+        self.__reset_next_step()
+
+    def __give_fish_control(self):
+        """Setup done: lights 'trial_state', the fish drives, timer runs."""
+        self.__setup_running = False
+        if not self.__ongoing_trial:
+            return
+        self.__fish_started = True
+        self.__apply_lights("trial_state")
+        self.__control_mode_pub.publish(StringMsg("trial"))
         self.__motor_set_mode("trial")
         self.__motor_set_speed(1.0)
+        if self.__trial_start_time is None:
+            self.__trial_start_time = time.time()
+            self.__trial_timer_value_label.setText("00:00")
+            self.__trial_timer.start(1000)
+        self.__log_event("fish_control_start", f"Trial {self.__current_trial}: fish drives")
+        self.__session_log("fish_control_start", f"trial={self.__current_trial}")
+        self.statusBar().showMessage("The fish drives.", 5000)
 
     def __on_continue_click(self):
         self.__start_button.setDisabled(True)
@@ -2262,6 +2329,11 @@ class MainWindow(QMainWindow):
         self.__notes_button.setDisabled(False)
 
         self.__ongoing_trial = True
+        if not self.__fish_started:
+            # Paused during setup: run the setup again from the start.
+            self.__log_event("trial_continue", "Trial resumed by user: setup again")
+            self.__start_setup()
+            return
         if self.__fish_done:
             # The fish already reached its target in this trial (fed).
             self.__motor_set_mode("idle")
@@ -2306,6 +2378,7 @@ class MainWindow(QMainWindow):
             except Exception as e:
                 self.logwarn(f"Failed to stop Go To: {e}")
 
+        self.__cancel_reset_sequence("trial paused")
         self.__cancel_rotation("trial paused")
 
         self.__motor_set_mode("idle")
@@ -2341,9 +2414,8 @@ class MainWindow(QMainWindow):
             self.__trial_popup.close()
             self.__trial_popup = None
 
-        # Lights on reset: protocol-driven (off/on/dim), default off.
-        self.__apply_reset_lights()
-
+        self.__cancel_reset_sequence("trial reset")
+        self.__setup_running = False
         self.__cancel_rotation("trial reset")
         self.__motor_set_mode("idle")
         # Zero now: the fish's last command would run on for up to 1 s.
@@ -2371,12 +2443,15 @@ class MainWindow(QMainWindow):
             except Exception as e:
                 self.logwarn(f"Failed disabling go_home: {e}")
 
-        # Protocol reset: return to position, then rotate (physical moves,
-        # after the trial is fully stopped). Runs while the notes dialog is open.
-        self.__start_reset_sequence()
-
         # Optional free-text note, saved into this trial's folder
         self.__open_trial_notes()
+
+        # Then the next trial starts by itself: its own setup (lights, move,
+        # rotate) and the fish. To end the session: Pause, then Close.
+        if self.__session_folder is not None:
+            self.__current_trial += 1
+            self.__trial_num_value_label.setText(str(self.__current_trial))
+            self.__begin_trial()
 
     def __open_trial_notes(self):
         """Edit the note of the running trial, or of the last one.  Save writes
@@ -2474,10 +2549,10 @@ class MainWindow(QMainWindow):
             node = node[k]
         return node
 
-    def __apply_reset_lights(self):
-        """Set lights per protocol reset.lights (off/on/dim). Mirrors the GUI
-        0..255 brightness scale used elsewhere."""
-        state = self.__reset_cfg("lights", "state")
+    def __apply_lights(self, key):
+        """Set lights per protocol reset.lights[key] ('state' = during setup,
+        'trial_state' = when the fish drives): off/on/dim, 0..255 scale."""
+        state = self.__reset_cfg("lights", key)
         if state == "on":
             brightness = 255
         elif state == "dim":
@@ -2488,12 +2563,15 @@ class MainWindow(QMainWindow):
             try:
                 self.__dim_lights(brightness)
             except Exception as e:
-                self.logwarn(f"Failed setting lights on reset: {e}")
-        self.__log_event("light_control", f"Brightness set to {brightness}/255 (reset:{state})")
-        self.__session_log("reset_lights", f"state={state} brightness={brightness}")
+                self.logwarn(f"Failed setting lights ({key}): {e}")
+        self.__log_event("light_control", f"Brightness set to {brightness}/255 ({key}:{state})")
+        self.__session_log("lights", f"{key}={state} brightness={brightness}")
+        # Show it without the slider sending a second, full-brightness command.
+        self.__lights_slider.blockSignals(True)
         self.__lights_slider.setValue(1 if brightness > 0 else 0)
+        self.__lights_slider.blockSignals(False)
 
-    # ---- protocol reset sequence: return -> rotate -> done -----------------
+    # ---- protocol setup sequence: return -> rotate -> fish -----------------
     # Go Home / Go To and the quarter turn cannot run at once (each cancels or
     # refuses the other), so they run one after the other, driven by
     # go_home/enabled and rotate/active turning False.
@@ -2506,7 +2584,6 @@ class MainWindow(QMainWindow):
         if self.__reset_cfg("rotate", "enabled"):
             self.__reset_steps.append(("rotate", None))
         self.__reset_step_running = None
-        self.__reset_next_step()
 
     def __cancel_reset_sequence(self, why):
         if getattr(self, '_MainWindow__reset_steps', None) or \
@@ -2515,6 +2592,10 @@ class MainWindow(QMainWindow):
             self.__session_log("reset_sequence", f"cancelled: {why}")
         self.__reset_steps = []
         self.__reset_step_running = None
+        if getattr(self, '_MainWindow__setup_running', False):
+            self.__setup_running = False
+            self.statusBar().showMessage(
+                f"Setup stopped ({why}). Pause, then Continue to set up again.", 15000)
 
     def __reset_next_step(self):
         """Start the next reset step; called again when the running one ends."""
@@ -2526,6 +2607,8 @@ class MainWindow(QMainWindow):
             if started:
                 self.__reset_step_running = kind
                 return
+        if self.__setup_running:
+            self.__give_fish_control()
 
     def __reset_step_ended(self, kind):
         """GUI thread: go_home/enabled or rotate/active went False."""

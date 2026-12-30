@@ -13,6 +13,8 @@ LIDAR_OFFSET: 90
 LIDAR_STALE_S: 0.03
 # go_home runs on the station: scans cross the network, so allow for its jitter.
 LIDAR_STALE_S_STATION: 0.1
+# Trial time-up popup: Reset is applied if no one presses Snooze within this (s).
+TRIAL_UP_AUTO_RESET_S: 30
 
 DIMMER_PORT: /dev/light_dimmer
 DIMMER_PORT_SPEED: 115200
