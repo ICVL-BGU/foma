@@ -48,7 +48,7 @@ driver they are typically already installed; verify with the probes in
 
 ```bash
 # ROS noetic uses system Python 3.8; install with --user or in your venv
-pip3 install --user PyTurboJPEG PyYAML numpy
+pip3 install --user PyTurboJPEG PyYAML numpy h5py
 ```
 
 `PyTurboJPEG` is optional — the helper falls back to `cv2.imdecode` if
