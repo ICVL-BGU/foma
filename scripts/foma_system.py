@@ -14,6 +14,7 @@ The live tests import this module for the same steps. No passwords are
 stored: the working address is cached in ~/.config/foma/pi_ssh.
 """
 import glob
+import datetime
 import os
 import re
 import shlex
@@ -340,6 +341,9 @@ class System:
         if self.pi_started and self.pi:
             say("Stopping the robot nodes...")
             ssh(self.pi, "pkill -INT -f 'roslaunch foma foma.launch'", timeout=15)
+            time.sleep(2)                    # let the nodes flush their logs
+        if self.pi:
+            fetch_pi_logs(self.pi)
         for p in reversed(self.procs):
             try:
                 os.killpg(os.getpgid(p.pid), signal.SIGINT)
@@ -350,6 +354,31 @@ class System:
                 except Exception:
                     pass
         self.procs = []
+
+
+def fetch_pi_logs(pi, dest_root=LOG_DIR):
+    """Copy the robot's ROS logs (newest roslaunch run) to the station,
+    into ~/foma_logs/<date>_pi_ros_<run id>/. Already copied runs are
+    copied again only when they changed. Never raises."""
+    try:
+        rc, run = ssh(pi, "readlink -f ~/.ros/log/latest", timeout=15)
+        run = run.strip().splitlines()[-1] if rc == 0 and run.strip() else ""
+        if not run or "/" not in run:
+            warn("No ROS logs found on the Pi to copy.")
+            return None
+        stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M")
+        dest = os.path.join(dest_root, f"{stamp}_pi_ros_{os.path.basename(run)[:8]}")
+        os.makedirs(dest, exist_ok=True)
+        r = subprocess.run(["scp", "-q", "-r", *SSH_OPTS, "-o", "BatchMode=yes",
+                            f"{pi}:{run}/.", dest], capture_output=True, text=True, timeout=120)
+        if r.returncode != 0:
+            warn(f"Could not copy the Pi logs: {(r.stderr or r.stdout).strip()[-300:]}")
+            return None
+        say(f"Robot logs copied to {dest}")
+        return dest
+    except Exception as e:
+        warn(f"Could not copy the Pi logs: {e}")
+        return None
 
 
 def bring_up(yes=False, station=True):

@@ -332,8 +332,12 @@ class TestRun:
         sysm = getattr(self, "system", None)
         if sysm is not None and sysm.procs:
             n = len(sysm.procs)
-            sysm.stop()
+            sysm.stop()                      # also copies the Pi logs
             self.say(f"Stopped {n} process(es) this script started.")
+        elif self.pi_ssh:
+            d = foma_system.fetch_pi_logs(self.pi_ssh)
+            if d:
+                self.say(f"Robot (Pi) ROS logs copied to {d}")
 
 
 # ---------------------------------------------------------------- ROS I/O
