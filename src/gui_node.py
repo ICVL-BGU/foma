@@ -1278,7 +1278,16 @@ class MainWindow(QMainWindow):
             total_fed = 0
             for entry in os.listdir(session_path):
                 trial_events_path = os.path.join(session_path, entry, "trial_events.csv")
-                if os.path.isfile(trial_events_path):
+                trial_h5_path = os.path.join(session_path, entry, "trial_data.h5")
+                if not os.path.isfile(trial_events_path) and os.path.isfile(trial_h5_path):
+                    # trial already packed into HDF5 by the post-process
+                    try:
+                        from etc import trial_data
+                        total_fed += sum(1 for _t, et, _d in trial_data.read_events(os.path.join(session_path, entry))
+                                         if et == 'feeding')
+                    except Exception as e:
+                        self.logwarn(f"Could not read {trial_h5_path}: {e}")
+                elif os.path.isfile(trial_events_path):
                     try:
                         with open(trial_events_path, 'r') as f:
                             reader = csv.reader(f)

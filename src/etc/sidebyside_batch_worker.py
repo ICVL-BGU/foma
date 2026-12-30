@@ -136,8 +136,8 @@ def main():
     for t in trials:
         print(f'  queued: {t}')
     if not trials:
-        print('batch: nothing to build; done.')
-        return 0
+        print('batch: nothing to build.')
+        return convert_to_hdf5(args.root, date_prefix)
 
     nworkers = max(1, min(args.jobs, len(trials)))
     jobs_q = collections.deque(trials)
@@ -156,7 +156,27 @@ def main():
 
     failures = sum(1 for rc in results if rc != 0)
     print(f'batch: done. built={len(results) - failures} failed={failures}')
-    return 1 if failures else 0
+    rc = convert_to_hdf5(args.root, date_prefix)
+    return 1 if failures or rc else 0
+
+
+def convert_to_hdf5(root, date_prefix):
+    """Pack today's trial CSVs into trial_data.h5 (after the side-by-side
+    videos are built, since those read the CSVs). CSVs are deleted only
+    after the HDF5 file is verified value by value."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    try:
+        import trial_data
+        trial_data._h5py()
+    except Exception as e:
+        print(f'hdf5: skipped, CSVs kept ({e})')
+        return 0
+    sessions = [os.path.join(root, s) for s in sorted(os.listdir(root))
+                if s.startswith(date_prefix) and os.path.isdir(os.path.join(root, s))]
+    if not sessions:
+        return 0
+    counts = trial_data.convert_all(sessions, min_age_s=60, log=lambda m: print('hdf5: ' + m))
+    return 1 if counts.get('failed') or counts.get('conflict') else 0
 
 
 if __name__ == '__main__':

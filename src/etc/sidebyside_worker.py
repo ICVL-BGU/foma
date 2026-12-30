@@ -31,6 +31,8 @@ import time
 
 import cv2
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
 
 # ----------------------------- helpers --------------------------------------
 
@@ -107,6 +109,17 @@ def wait_for_reframe(log_path, appear_timeout_s=30.0, done_timeout_s=900.0):
 def _read_csv(path):
     rows = []
     if not os.path.isfile(path):
+        # CSVs are packed into trial_data.h5 after the trial (trial_data.py)
+        stream = os.path.splitext(os.path.basename(path))[0]
+        if stream == 'lidar_scans':
+            stream = 'lidar'
+        try:
+            import trial_data
+            if stream in trial_data.STREAM_BY_NAME and os.path.isfile(
+                    os.path.join(os.path.dirname(path), trial_data.H5_NAME)):
+                return trial_data.read_rows(os.path.dirname(path), stream)
+        except Exception as e:
+            print(f'could not read {stream} from trial_data.h5: {e}')
         return rows
     with open(path, newline='') as f:
         rdr = csv.reader(f)
