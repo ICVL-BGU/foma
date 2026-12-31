@@ -78,6 +78,7 @@ class MainWindow(QMainWindow):
     heading_hold_auto_signal = pyqtSignal(bool)
     go_home_result_signal = pyqtSignal(str)
     fish_fed_signal = pyqtSignal()
+    feeder_moved_signal = pyqtSignal(int, bool, str)
 
     # Dead-man: an un-refreshed jog intent expires after this.
     JOG_HOLD_S = 0.5
@@ -87,6 +88,8 @@ class MainWindow(QMainWindow):
 
     def __init__(self):
         super(MainWindow, self).__init__()
+
+        self.__foma_label_text = None   # (room, image) position, shown by the display timer
 
         # Rospy configs
         self.__init_subscriptions_and_services()
@@ -110,6 +113,7 @@ class MainWindow(QMainWindow):
         self.heading_hold_auto_signal.connect(self.__update_heading_hold_auto)
         self.go_home_result_signal.connect(self.__update_go_home_result)
         self.fish_fed_signal.connect(self.__on_fish_fed)
+        self.feeder_moved_signal.connect(self.__on_feeder_moved)
         # Latched state topics are subscribed only now: a latched message
         # that arrives before its signal is connected would be lost.
         rospy.Subscriber('motor_control/heading_hold_enabled', Bool,
@@ -134,11 +138,25 @@ class MainWindow(QMainWindow):
         self.__lidar_status_timer.timeout.connect(self.__refresh_lidar_status)
         self.__lidar_status_timer.start(250)
 
+        self.__shutdown_timer = QTimer(self)
+        self.__shutdown_timer.timeout.connect(self.__quit_on_ros_shutdown)
+        self.__shutdown_timer.start(200)
+
         # Trial timer: ticks once per second while a trial is running
         self.__trial_timer = QTimer(self)
         self.__trial_timer.timeout.connect(self.__update_trial_timer)
 
+    def __quit_on_ros_shutdown(self):
+        """Ctrl-C or roslaunch stopping the node: leave the Qt loop. Without
+        this the window stays open until roslaunch kills it."""
+        if rospy.is_shutdown():
+            QApplication.quit()
+
     def __pump_displays(self):
+        text = self.__foma_label_text
+        if text is not None:
+            self.__foma_room_position_value_label.setText(text[0])
+            self.__foma_img_position_value_label.setText(text[1])
         fish = self.__latest_fish
         if fish is not None:
             self.__update_left_display(fish)
@@ -818,31 +836,33 @@ class MainWindow(QMainWindow):
         self.__manual_control_window.setLayout(control_layout)
         self.__manual_control_window.show()
 
+    # ROS callbacks run in their own threads and must never touch a widget:
+    # Qt can crash (segfault). They emit a signal; the slot below runs in the
+    # GUI thread.
     def __update_feeder_status(self, msg: TriggerResponse):
         if msg.success:
             self.fish_fed_signal.emit()     # GUI thread: maybe end fish control
-            try:
-                times_fed = int(self.__times_fed_value_label.text()) if self.__times_fed_value_label.text() != "N/A" else 0
-                times_fed += 1
-                self.__times_fed_value_label.setText(str(times_fed))
-                self.__log_event("feeder_fed", f"Feeder fed. Total times fed: {times_fed}")
-            except ValueError:
-                self.logwarn("Received invalid times fed value from feeder status update")
-        else:
-            self.logwarn(f"Feeder reported failure: {msg.message}")
+        self.feeder_moved_signal.emit(1, bool(msg.success), str(msg.message))
 
     def __update_feeder_reverse(self, msg: TriggerResponse):
-        """Feeder turned back one hole: count one feed less (not below 0)."""
-        if msg.success:
-            try:
-                text = self.__times_fed_value_label.text()
-                times_fed = max(0, (int(text) if text != "N/A" else 0) - 1)
-                self.__times_fed_value_label.setText(str(times_fed))
-                self.__log_event("feeder_reversed", f"Feeder reversed one hole. Total times fed: {times_fed}")
-            except ValueError:
-                self.logwarn("Received invalid times fed value from feeder reverse update")
+        self.feeder_moved_signal.emit(-1, bool(msg.success), str(msg.message))
+
+    def __on_feeder_moved(self, step, success, message):
+        """Count a feed (+1), or one feed less after a reverse (not below 0)."""
+        if not success:
+            self.logwarn(f"Feeder reported failure: {message}")
+            return
+        try:
+            text = self.__times_fed_value_label.text()
+            times_fed = max(0, (int(text) if text != "N/A" else 0) + step)
+        except ValueError:
+            self.logwarn("Received invalid times fed value from feeder status update")
+            return
+        self.__times_fed_value_label.setText(str(times_fed))
+        if step > 0:
+            self.__log_event("feeder_fed", f"Feeder fed. Total times fed: {times_fed}")
         else:
-            self.logwarn(f"Feeder reported failure: {msg.message}")
+            self.__log_event("feeder_reversed", f"Feeder reversed one hole. Total times fed: {times_fed}")
 
     def __on_go_home_state(self, msg: Bool):
         self.go_home_state_signal.emit(bool(msg.data))
@@ -1473,9 +1493,10 @@ class MainWindow(QMainWindow):
             y = np.clip(self.__foma_world_location.y, 0, self.__room_map_frame_shape[0] - 1).astype(int)
             cv2.circle(self.__room_map, (x, y), 2, (0, 255, 0), -1)
 
-        # Update the FOMA room position label
-        self.__foma_room_position_value_label.setText(f"({round(location.world.x * self.__room_floor_map_shape[1])}, {round(location.world.y * self.__room_floor_map_shape[0])})")
-        self.__foma_img_position_value_label.setText(f"({round(self.__foma_img_location.x)}, {round(self.__foma_img_location.y)})")
+        # Shown by the display timer: a ROS thread must not touch a label.
+        self.__foma_label_text = (
+            f"({round(location.world.x * self.__room_floor_map_shape[1])}, {round(location.world.y * self.__room_floor_map_shape[0])})",
+            f"({round(self.__foma_img_location.x)}, {round(self.__foma_img_location.y)})")
 
         # Display timer already redraws at 25 Hz; no need to push another
         # frame here. The dot will appear on the next paint with no growing
