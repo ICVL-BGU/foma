@@ -60,3 +60,30 @@ def test_build_check_ignores_files_not_in_cmake(tmp_path, monkeypatch):
     (gen / "_Float.py").write_text("")
     assert fs.build_needed_local() == []
     assert remote() == []
+
+
+def test_pi_logs_copied(tmp_path, monkeypatch):
+    """The files of the Pi's newest run (with sub-folders) reach the station."""
+    run = tmp_path / "log" / "39b9dc1a-0527"
+    (run / "sub").mkdir(parents=True)
+    (run / "lidar_node-1.log").write_text("lidar\n")
+    (run / "sub" / "a.log").write_text("a\n")
+    real = subprocess.run
+
+    def fake(cmd, **k):
+        if cmd[0] == "ssh":
+            return real(["bash", "-c", cmd[-1]], **k)
+        return real(cmd, **k)
+    monkeypatch.setattr(subprocess, "run", fake)
+    monkeypatch.setattr(fs, "ssh", lambda *a, **k: (0, f"{run}\n"))
+    dest = fs.fetch_pi_logs("fov@pi", str(tmp_path / "out"))
+    assert open(os.path.join(dest, "lidar_node-1.log")).read() == "lidar\n"
+    assert open(os.path.join(dest, "sub", "a.log")).read() == "a\n"
+
+
+def test_pi_logs_failure_leaves_no_empty_folder(tmp_path, monkeypatch):
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: types.SimpleNamespace(
+        stdout=b"", stderr=b"Connection refused", returncode=255))
+    monkeypatch.setattr(fs, "ssh", lambda *a, **k: (0, "/home/fov/.ros/log/x\n"))
+    assert fs.fetch_pi_logs("fov@pi", str(tmp_path / "out")) is None
+    assert not (tmp_path / "out").exists()

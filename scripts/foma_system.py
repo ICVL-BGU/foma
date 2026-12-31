@@ -434,11 +434,20 @@ def fetch_pi_logs(pi, dest_root=LOG_DIR):
             return None
         stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M")
         dest = os.path.join(dest_root, f"{stamp}_pi_ros_{os.path.basename(run)[:8]}")
+        # tar over ssh, not "scp -r run/.": the station's older scp refuses "."
+        # as a file name and leaves an empty folder.
+        r = subprocess.run(["ssh", *SSH_OPTS, "-o", "BatchMode=yes", pi,
+                            f"tar -C {shlex.quote(run)} -cf - ."],
+                           capture_output=True, timeout=120)
+        # tar exits with 1 when a log grew while it was read; the copy is good.
+        if r.returncode not in (0, 1) or not r.stdout:
+            warn(f"Could not copy the Pi logs: {r.stderr.decode(errors='replace').strip()[-300:]}")
+            return None
         os.makedirs(dest, exist_ok=True)
-        r = subprocess.run(["scp", "-q", "-r", *SSH_OPTS, "-o", "BatchMode=yes",
-                            f"{pi}:{run}/.", dest], capture_output=True, text=True, timeout=120)
-        if r.returncode != 0:
-            warn(f"Could not copy the Pi logs: {(r.stderr or r.stdout).strip()[-300:]}")
+        x = subprocess.run(["tar", "-C", dest, "-xf", "-"], input=r.stdout,
+                           capture_output=True, timeout=60)
+        if x.returncode != 0 or not os.listdir(dest):
+            warn(f"Could not unpack the Pi logs: {x.stderr.decode(errors='replace').strip()[-300:]}")
             return None
         say(f"Robot logs copied to {dest}")
         return dest

@@ -343,7 +343,15 @@ def t_location():
     hz, items = L.rate("localization/location", FomaLocation, 3.0)
     L.expect(hz > 3, f"localization/location at {hz:.1f} Hz: is the robot visible to the room camera?")
     w = items[-1][1].world
-    return f"{hz:.1f} Hz, robot at ({w.x:.2f}, {w.y:.2f})"
+    # The node repeats the last position while the robot is not detected, so
+    # the rate alone proves nothing. A real detection changes a little in
+    # every frame; exact repeats mean the camera does not see the robot.
+    pos = [(m.world.x, m.world.y) for _, m in items]
+    new = sum(a != b for a, b in zip(pos, pos[1:])) / max(1, len(pos) - 1)
+    where = f"({w.x:.2f}, {w.y:.2f}), new position in {new:.0%} of frames"
+    L.expect(new >= 0.5, f"room camera does not see the robot: last known {where}")
+    L.expect(0 <= w.x <= 1 and 0 <= w.y <= 1, f"position outside the room: {where}")
+    return f"{hz:.1f} Hz, robot at {where}"
 
 
 def wait_gh(kind, t, timeout):
