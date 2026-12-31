@@ -54,6 +54,7 @@ class LocalizationNode(AbstractNode):
         self.__floor_map_shape = tuple(rospy.get_param('/ROOM_FLOOR_MAP_SHAPE'))
         self.__report_t = rospy.get_time()
         self.__counts = [0, 0, 0, 0]    # frames, FOMA seen, LIDAR seen, either
+        self.__outside = 0              # detections mapped outside the room
 
     def read_image(self, img_msg: CompressedImage):
         try:
@@ -76,10 +77,13 @@ class LocalizationNode(AbstractNode):
 
         self.__count(foma_det, lidar_det)
         result = self.__localize(lidar_det, foma_det)
+        # world.z = 1 only when the robot was detected inside the room in this
+        # frame; 0 = the last position is repeated (0, 0 before the first one).
+        self.location.world.z = 0.0
         if result is not None:
             x_i, y_i, x_w, y_w = result
             self.location.image = Point(x_i, y_i, 0)
-            self.location.world = Point(x_w / self.__floor_map_shape[1], y_w / self.__floor_map_shape[0], 0)
+            self.location.world = Point(x_w / self.__floor_map_shape[1], y_w / self.__floor_map_shape[0], 1.0)
 
         self.location_pub.publish(self.location)
 
@@ -97,6 +101,9 @@ class LocalizationNode(AbstractNode):
         if c[3] < c[0]:
             rospy.logwarn(f"Detection last {now - self.__report_t:.0f}s: robot in "
                           f"{c[3]}/{c[0]} frames (FOMA {c[1]}, LIDAR {c[2]})")
+        if self.__outside:
+            rospy.logwarn(f"Ignored {self.__outside} detection(s) outside the room")
+            self.__outside = 0
         self.__report_t = now
         self.__counts = [0, 0, 0, 0]
 
@@ -125,6 +132,13 @@ class LocalizationNode(AbstractNode):
         """Fuse LIDAR/FOMA detections -> (x_i, y_i, x_w, y_w) or None."""
         lp = self.__map(self.lidar_params, lidar_det) if lidar_det else None
         fp = self.__map(self.foma_params, foma_det) if foma_det else None
+        # A position outside the floor map is a false detection: ignore it.
+        if lp is not None and not self.__in_room(lp):
+            lp = None
+            self.__outside += 1
+        if fp is not None and not self.__in_room(fp):
+            fp = None
+            self.__outside += 1
 
         if lp is None and fp is None:
             return None
@@ -139,6 +153,10 @@ class LocalizationNode(AbstractNode):
         x_w = ALPHA_X * lp[0] + (1 - ALPHA_X) * fp[0]
         y_w = ALPHA_Y * lp[1] + (1 - ALPHA_Y) * fp[1]
         return lidar_det[0], lidar_det[1], x_w, y_w
+
+    def __in_room(self, p):
+        return (0 <= p[0] <= self.__floor_map_shape[1]
+                and 0 <= p[1] <= self.__floor_map_shape[0])
 
     def __map(self, params, det):
         """det = (xc_n, yc_n, conf) -> world (x_w, y_w). Scale to native px first."""

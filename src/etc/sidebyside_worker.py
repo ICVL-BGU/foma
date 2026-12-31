@@ -208,16 +208,18 @@ def _draw_foma_overlay(frame, speed_row, w, h):
 
 
 def _draw_foma_location_overlay(frame, loc_row, sx, sy):
-    """loc_row: [time, x_w, y_w, x_i, y_i]. x_i,y_i are pixels in the
+    """loc_row: [time, x_w, y_w, x_i, y_i(, detected)]. x_i,y_i are pixels in the
     ROOM_CAMERA_FRAME_SHAPE space; sx,sy scale them to the room video size.
-    Mirrors gui_node __update_foma_location dot on the room camera."""
+    Mirrors gui_node __update_foma_location dot on the room camera; gray =
+    not detected in this frame, last position held."""
     if loc_row is None:
         return
     try:
         px = int(loc_row[3] * sx); py = int(loc_row[4] * sy)
     except (IndexError, ValueError):
         return
-    cv2.circle(frame, (px, py), 14, (0, 255, 0), -1)
+    seen = len(loc_row) < 6 or loc_row[5] > 0.5     # older files: no column
+    cv2.circle(frame, (px, py), 14, (0, 255, 0) if seen else (150, 150, 150), -1)
     cv2.putText(frame, "FOMA", (px + 18, py - 18),
                 cv2.FONT_HERSHEY_SIMPLEX, 1.2, (255, 255, 255), 3, cv2.LINE_AA)
 

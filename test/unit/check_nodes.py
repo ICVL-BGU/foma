@@ -58,6 +58,22 @@ cb(msg(1.0,10,20,1,0,1.0)); cb(msg(3.0,0,0,0,0,0)); w2._CSVWriterNode__set_write
 assert list(csv.reader(open(os.path.join(d3,'fish_location.csv'))))==[['time','x','y','angle'],['1.0','10','20','0.0']]
 print("csv writer ok")
 
+# --- robot location: detected column; nan until the first detection
+params.update({'~topic':'localization/location','~msg_type':'FomaLocation','~filename':'foma_location.csv',
+ '~data_type':'foma_location','~fields':['time','x_w','y_w','x_i','y_i','detected']})
+def loc(t,x,y,z): return Any(header=Any(stamp=r.Time(t)),image=V3(x,y,0),world=V3(x,y,z))
+def record(msgs):
+    w=cw.CSVWriterNode(); d=tempfile.mkdtemp(); w._CSVWriterNode__set_write(Any(msg='start',folder=d))
+    for m in msgs: Sub.all[-1].cb(m)
+    w._CSVWriterNode__set_write(Any(msg='stop'))
+    return list(csv.reader(open(os.path.join(d,'foma_location.csv'))))
+got=record([loc(1.0,0,0,0.0),loc(2.0,0.5,0.25,1.0),loc(3.0,0.5,0.25,0.0)])
+assert got[1]==['1.0','nan','nan','nan','nan','0'], got
+assert got[2]==['2.0','50.0','25.0','50.0','25.0','1'] and got[3]==['3.0','50.0','25.0','50.0','25.0','0'], got
+params['~fields']=['time','x_w','y_w','x_i','y_i']      # old config: old rows
+assert record([loc(2.0,0.5,0.25,1.0)])[1]==['2.0','50.0','25.0','50.0','25.0']
+print("robot location detected column ok")
+
 # --- new fish file through trial_data + sidebyside filter
 import trial_data, numpy as np
 os.utime

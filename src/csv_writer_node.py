@@ -171,6 +171,11 @@ class CSVWriterNode(AbstractNode):
             foma_img_location.x,
             foma_img_location.y
         ]
+        if len(self.__fields) >= 6:
+            seen = location.world.z > 0.5
+            if not seen and location.world.x == 0 and location.world.y == 0:
+                row[1:] = [float('nan')] * 4    # never detected so far
+            row.append(1 if seen else 0)
         self.__write_row(row)
 
     def __foma_speed_callback(self, speed_msg: TwistStamped):

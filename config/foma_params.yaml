@@ -257,7 +257,9 @@ csv_writer_foma_location:
   msg_type: FomaLocation
   filename: foma_location.csv
   data_type: foma_location
-  fields: [time, x_w, y_w, x_i, y_i]
+  # detected: 1 = robot found inside the room in this frame; 0 = last
+  # position repeated (nan if it was never found yet).
+  fields: [time, x_w, y_w, x_i, y_i, detected]
 
 csv_writer_fish_location:
   topic: fish_detection/state
